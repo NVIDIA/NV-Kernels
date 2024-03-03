@@ -983,6 +983,14 @@ int do_md_run(struct mddev *mddev);
 
 extern const struct block_device_operations md_fops;
 
+/*
+ * MD devices can be used undeneath by DM, in which case ->gendisk is NULL.
+ */
+static inline bool mddev_is_dm(struct mddev *mddev)
+{
+	return !mddev->gendisk;
+}
+
 static inline bool md_cloned_bio(struct mddev *mddev, struct bio *bio)
 {
 	return bio->bi_pool == &mddev->io_clone_set;
