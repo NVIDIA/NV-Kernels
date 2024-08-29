@@ -14,6 +14,7 @@
 #include <linux/pagemap.h>
 #include <linux/pm_runtime.h>
 #include <linux/memory-failure.h>
+#include "egm.h"
 
 /*
  * The device memory usable to the workloads running in the VM is cached
@@ -71,10 +72,13 @@ struct nvgrace_gpu_pci_core_device {
 	bool reset_done;
 	/* CXL Device DVSEC offset; 0 if not present (legacy GB path) */
 	int cxl_dvsec;
+	int egm_node;
 };
 
 VFIO_PCI_CORE_DEFINE_CALLBACKS(nvgrace_gpu, struct nvgrace_gpu_pci_core_device,
 			       core_device)
+
+static bool egm_enabled;
 
 static void nvgrace_gpu_init_fake_bar_emu_regs(struct vfio_device *core_vdev)
 {
@@ -1163,6 +1167,13 @@ nvgrace_gpu_fetch_memory_property(struct pci_dev *pdev,
 }
 
 static int
+nvgrace_gpu_has_egm_property(struct pci_dev *pdev, u64 *pegmpxm)
+{
+	return device_property_read_u64(&pdev->dev, "nvidia,egm-pxm",
+					pegmpxm);
+}
+
+static int
 nvgrace_gpu_init_nvdev_struct(struct pci_dev *pdev,
 			      struct nvgrace_gpu_pci_core_device *nvdev,
 			      u64 memphys, u64 memlength)
@@ -1341,11 +1352,17 @@ static int nvgrace_gpu_probe(struct pci_dev *pdev,
 	const struct vfio_device_ops *ops = &nvgrace_gpu_pci_core_ops;
 	struct nvgrace_gpu_pci_core_device *nvdev;
 	u64 memphys, memlength;
+	u64 egmpxm;
 	int ret;
 
 	ret = nvgrace_gpu_fetch_memory_property(pdev, &memphys, &memlength);
-	if (!ret)
+	if (!ret) {
 		ops = &nvgrace_gpu_pci_ops;
+
+		ret = nvgrace_gpu_has_egm_property(pdev, &egmpxm);
+		if (!ret)
+			egm_enabled = true;
+	}
 
 	nvdev = vfio_alloc_device(nvgrace_gpu_pci_core_device, core_device.vdev,
 				  &pdev->dev, ops);
@@ -1373,6 +1390,12 @@ static int nvgrace_gpu_probe(struct pci_dev *pdev,
 		if (ret)
 			goto out_put_vdev;
 		nvdev->core_device.pci_ops = &nvgrace_gpu_pci_dev_ops;
+
+		if (egm_enabled) {
+			register_egm_node(pdev);
+			nvdev->egm_node = egmpxm;
+		}
+
 	} else {
 		nvdev->core_device.pci_ops = &nvgrace_gpu_pci_dev_core_ops;
 	}
@@ -1391,6 +1414,9 @@ out_put_vdev:
 static void nvgrace_gpu_remove(struct pci_dev *pdev)
 {
 	struct nvgrace_gpu_pci_core_device *nvdev = pci_get_drvdata(pdev);
+
+	if (egm_enabled)
+		unregister_egm_node(nvdev->egm_node);
 
 	vfio_pci_core_unregister_device(&nvdev->core_device);
 	vfio_put_device(&nvdev->core_device.vdev);
