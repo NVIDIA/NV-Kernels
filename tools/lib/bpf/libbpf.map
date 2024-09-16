@@ -411,5 +411,7 @@ LIBBPF_1.3.0 {
 
 LIBBPF_1.4.0 {
 	global:
+		btf_ext__endianness;
 		btf_ext__raw_data;
+		btf_ext__set_endianness;
 } LIBBPF_1.3.0;
