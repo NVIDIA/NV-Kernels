@@ -271,13 +271,25 @@ __kmem_cache_alias(const char *name, unsigned int size, unsigned int align,
  * @name: A string which is used in /proc/slabinfo to identify this cache.
  * @size: The size of objects to be created in this cache.
  * @align: The required alignment for the objects.
- * @flags: SLAB flags
+ * @flags: See the descriptions of individual flags. The common ones are listed
+ *         in the description below.
  * @useroffset: Usercopy region offset
  * @usersize: Usercopy region size
  * @ctor: A constructor for the objects.
  *
  * Cannot be called within a interrupt, but can be interrupted.
  * The @ctor is run when new pages are allocated by the cache.
+ *
+ * Commonly used @flags:
+ *
+ * &SLAB_ACCOUNT - Account allocations to memcg.
+ *
+ * &SLAB_HWCACHE_ALIGN - Align objects on cache line boundaries.
+ *
+ * &SLAB_RECLAIM_ACCOUNT - Objects are reclaimable.
+ *
+ * &SLAB_TYPESAFE_BY_RCU - Slab page (not individual objects) freeing delayed
+ * by a grace period - see the full description before using.
  *
  * The flags are
  *
@@ -387,11 +399,23 @@ EXPORT_SYMBOL(kmem_cache_create_usercopy);
  * @name: A string which is used in /proc/slabinfo to identify this cache.
  * @size: The size of objects to be created in this cache.
  * @align: The required alignment for the objects.
- * @flags: SLAB flags
+ * @flags: See the descriptions of individual flags. The common ones are listed
+ *         in the description below.
  * @ctor: A constructor for the objects.
  *
  * Cannot be called within a interrupt, but can be interrupted.
  * The @ctor is run when new pages are allocated by the cache.
+ *
+ * Commonly used @flags:
+ *
+ * &SLAB_ACCOUNT - Account allocations to memcg.
+ *
+ * &SLAB_HWCACHE_ALIGN - Align objects on cache line boundaries.
+ *
+ * &SLAB_RECLAIM_ACCOUNT - Objects are reclaimable.
+ *
+ * &SLAB_TYPESAFE_BY_RCU - Slab page (not individual objects) freeing delayed
+ * by a grace period - see the full description before using.
  *
  * The flags are
  *
