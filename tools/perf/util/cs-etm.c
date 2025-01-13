@@ -361,14 +361,16 @@ static int cs_etm__process_aux_output_hw_id(struct perf_session *session,
 	evsel = evlist__event2evsel(session->evlist, event);
 	if (!evsel)
 		return -EINVAL;
+	perf_sample__init(&sample, /*all=*/false);
 	err = evsel__parse_sample(evsel, event, &sample);
 	if (err)
-		return err;
+		goto out;
 	cpu = sample.cpu;
 	if (cpu == -1) {
 		/* no CPU in the sample - possibly recorded with an old version of perf */
 		pr_err("CS_ETM: no CPU AUX_OUTPUT_HW_ID sample. Use compatible perf to record.");
-		return -EINVAL;
+		err = -EINVAL;
+		goto out;
 	}
 
 	/* See if the ID is mapped to a CPU, and it matches the current CPU */
@@ -377,36 +379,41 @@ static int cs_etm__process_aux_output_hw_id(struct perf_session *session,
 		cpu_data = inode->priv;
 		if ((int)cpu_data[CS_ETM_CPU] != cpu) {
 			pr_err("CS_ETM: map mismatch between HW_ID packet CPU and Trace ID\n");
-			return -EINVAL;
+			err = -EINVAL;
+			goto out;
 		}
 
 		/* check that the mapped ID matches */
 		err = cs_etm__metadata_get_trace_id(&curr_chan_id, cpu_data);
 		if (err)
-			return err;
+			goto out;
 		if (curr_chan_id != trace_chan_id) {
 			pr_err("CS_ETM: mismatch between CPU trace ID and HW_ID packet ID\n");
-			return -EINVAL;
+			err = -EINVAL;
+			goto out;
 		}
 
 		/* mapped and matched - return OK */
-		return 0;
+		err = 0;
+		goto out;
 	}
 
 	cpu_data = get_cpu_data(etm, cpu);
 	if (cpu_data == NULL)
-		return err;
+		goto out;
 
 	/* not one we've seen before - lets map it */
 	err = cs_etm__map_trace_id(trace_chan_id, cpu_data);
 	if (err)
-		return err;
+		goto out;
 
 	/*
 	 * if we are picking up the association from the packet, need to plug
 	 * the correct trace ID into the metadata for setting up decoders later.
 	 */
 	err = cs_etm__metadata_set_trace_id(trace_chan_id, cpu_data);
+out:
+	perf_sample__exit(&sample);
 	return err;
 }
 
@@ -1477,8 +1484,9 @@ static int cs_etm__synth_instruction_sample(struct cs_etm_queue *etmq,
 	int ret = 0;
 	struct cs_etm_auxtrace *etm = etmq->etm;
 	union perf_event *event = tidq->event_buf;
-	struct perf_sample sample = {.ip = 0,};
+	struct perf_sample sample;
 
+	perf_sample__init(&sample, /*all=*/true);
 	event->sample.header.type = PERF_RECORD_SAMPLE;
 	event->sample.header.misc = cs_etm__cpu_mode(etmq, addr, packet->el);
 	event->sample.header.size = sizeof(struct perf_event_header);
@@ -1515,6 +1523,7 @@ static int cs_etm__synth_instruction_sample(struct cs_etm_queue *etmq,
 			"CS ETM Trace: failed to deliver instruction event, error %d\n",
 			ret);
 
+	perf_sample__exit(&sample);
 	return ret;
 }
 
@@ -3166,9 +3175,10 @@ static int cs_etm__queue_aux_records_cb(struct perf_session *session, union perf
 	evsel = evlist__event2evsel(session->evlist, event);
 	if (!evsel)
 		return -EINVAL;
+	perf_sample__init(&sample, /*all=*/false);
 	ret = evsel__parse_sample(evsel, event, &sample);
 	if (ret)
-		return ret;
+		goto out;
 
 	/*
 	 * Loop through the auxtrace index to find the buffer that matches up with this aux event.
@@ -3183,7 +3193,7 @@ static int cs_etm__queue_aux_records_cb(struct perf_session *session, union perf
 			 * 1 ('not found')
 			 */
 			if (ret != 1)
-				return ret;
+				goto out;
 		}
 	}
 
@@ -3193,7 +3203,10 @@ static int cs_etm__queue_aux_records_cb(struct perf_session *session, union perf
 	 */
 	pr_err("CS ETM: Couldn't find auxtrace buffer for aux_offset: %#"PRI_lx64
 	       " tid: %d cpu: %d\n", event->aux.aux_offset, sample.tid, sample.cpu);
-	return 0;
+	ret = 0;
+out:
+	perf_sample__exit(&sample);
+	return ret;
 }
 
 static int cs_etm__queue_aux_records(struct perf_session *session)
