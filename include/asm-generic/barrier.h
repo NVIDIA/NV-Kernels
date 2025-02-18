@@ -305,7 +305,7 @@ do {									\
  * implementations.
  *
  * Note that platforms with a suitable cpu_poll_relax() implementation are
- * expected to define ARCH_HAS_CPU_RELAX.
+ * expected to define ARCH_HAS_OPTIMIZED_POLL.
  */
 #ifndef cpu_poll_relax
 #define cpu_poll_relax(ptr, val, timeout_ns)	cpu_relax()
@@ -360,7 +360,7 @@ do {									\
  * Equivalent to using READ_ONCE() on the condition variable.
  *
  * Callers that expect to wait for prolonged durations might want
- * to take into account the availability of ARCH_HAS_CPU_RELAX.
+ * to take into account the availability of ARCH_HAS_OPTIMIZED_POLL.
  *
  * Note that @ptr is expected to point to a memory address. Using this
  * interface with MMIO will be slower (since SMP_TIMEOUT_POLL_COUNT is
