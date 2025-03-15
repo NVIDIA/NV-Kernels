@@ -1054,7 +1054,7 @@ int btmtk_usb_setup(struct hci_dev *hdev)
 		 * when the bluetooth interface is closed.
 		 */
 		device_set_wakeup_capable(&btmtk_data->udev->dev, false);
-		fallthrough;
+		goto setup_firmware;
 	case 0x7902:
 	case 0x6639:
 		/* Reset the device to ensure it's in the initial state before
@@ -1065,6 +1065,7 @@ int btmtk_usb_setup(struct hci_dev *hdev)
 			btmtk_usb_subsys_reset(hdev, dev_id);
 		fallthrough;
 	case 0x7961:
+setup_firmware:
 		btmtk_fw_get_filename(fw_bin_name, sizeof(fw_bin_name), dev_id,
 				      fw_version, fw_flavor);
 
@@ -1073,11 +1074,13 @@ int btmtk_usb_setup(struct hci_dev *hdev)
 						dev_id);
 		if (err < 0) {
 			bt_dev_err(hdev, "Failed to set up firmware (%d)", err);
-			clear_bit(BTMTK_FIRMWARE_LOADED, &btmtk_data->flags);
+			if (dev_id == 0x7902 || dev_id == 0x6639)
+				clear_bit(BTMTK_FIRMWARE_LOADED, &btmtk_data->flags);
 			return err;
 		}
 
-		set_bit(BTMTK_FIRMWARE_LOADED, &btmtk_data->flags);
+		if (dev_id == 0x7902 || dev_id == 0x6639)
+			set_bit(BTMTK_FIRMWARE_LOADED, &btmtk_data->flags);
 
 		/* It's Device EndPoint Reset Option Register */
 		err = btmtk_usb_uhw_reg_write(hdev, MTK_EP_RST_OPT,
