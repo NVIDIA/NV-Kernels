@@ -6,6 +6,9 @@
  */
 #include <fcntl.h>
 #include <errno.h>
+#ifdef HAVE_BACKTRACE_SUPPORT
+#include <execinfo.h>
+#endif
 #include <unistd.h>
 #include <setjmp.h>
 #include <string.h>
@@ -212,6 +215,16 @@ static pid_t running_test_pid = -1;
 
 static void child_test_sig_handler(int sig)
 {
+#ifdef HAVE_BACKTRACE_SUPPORT
+	void *stackdump[32];
+	size_t stackdump_size;
+#endif
+
+	fprintf(stderr, "\n---- unexpected signal (%d) ----\n", sig);
+#ifdef HAVE_BACKTRACE_SUPPORT
+	stackdump_size = backtrace(stackdump, ARRAY_SIZE(stackdump));
+	__dump_stack(stderr, stackdump, stackdump_size);
+#endif
 	siglongjmp(run_test_jmp_buf, sig);
 }
 
@@ -238,7 +251,7 @@ static int run_test(struct test_suite *test, int test_case)
 		if (!dont_fork) {
 			err = sigsetjmp(run_test_jmp_buf, 1);
 			if (err) {
-				fprintf(stderr, "\n---- unexpected signal (%d) ----\n", err);
+				/* Received signal. */
 				err = err > 0 ? -err : -1;
 				goto err_out;
 			}
