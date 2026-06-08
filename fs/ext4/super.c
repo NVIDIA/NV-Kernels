@@ -4466,9 +4466,10 @@ static int ext4_handle_clustersize(struct super_block *sb)
 			le32_to_cpu(es->s_log_block_size);
 		sbi->s_clusters_per_group =
 			le32_to_cpu(es->s_clusters_per_group);
-		if (sbi->s_clusters_per_group > sb->s_blocksize * 8) {
+		if (sbi->s_clusters_per_group > sb->s_blocksize * 8 ||
+		    sbi->s_clusters_per_group & 7) {
 			ext4_msg(sb, KERN_ERR,
-				 "#clusters per group too big: %lu",
+				 "invalid #clusters per group: %lu",
 				 sbi->s_clusters_per_group);
 			return -EINVAL;
 		}
@@ -4487,9 +4488,10 @@ static int ext4_handle_clustersize(struct super_block *sb)
 				 "block size (%lu)", clustersize, sb->s_blocksize);
 			return -EINVAL;
 		}
-		if (sbi->s_blocks_per_group > sb->s_blocksize * 8) {
+		if (sbi->s_blocks_per_group > sb->s_blocksize * 8 ||
+		    sbi->s_blocks_per_group & 7) {
 			ext4_msg(sb, KERN_ERR,
-				 "#blocks per group too big: %lu",
+				 "invalid #blocks per group: %lu",
 				 sbi->s_blocks_per_group);
 			return -EINVAL;
 		}
@@ -5240,8 +5242,9 @@ static int ext4_block_group_meta_init(struct super_block *sb, int silent)
 		return -EINVAL;
 	}
 	if (sbi->s_inodes_per_group < sbi->s_inodes_per_block ||
-	    sbi->s_inodes_per_group > sb->s_blocksize * 8) {
-		ext4_msg(sb, KERN_ERR, "invalid inodes per group: %lu\n",
+	    sbi->s_inodes_per_group > sb->s_blocksize * 8 ||
+	    sbi->s_inodes_per_group & 7) {
+		ext4_msg(sb, KERN_ERR, "invalid inodes per group: %lu",
 			 sbi->s_inodes_per_group);
 		return -EINVAL;
 	}
