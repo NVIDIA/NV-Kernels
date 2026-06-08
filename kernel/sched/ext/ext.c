@@ -3218,6 +3218,13 @@ static void scx_disable_task(struct task_struct *p)
 	scx_set_task_state(p, SCX_TASK_READY);
 
 	/*
+	 * Reset the SCX-managed fields when @p leaves the BPF scheduler's
+	 * control, after ops.disable() has observed their final values.
+	 */
+	p->scx.dsq_vtime = 0;
+	p->scx.slice = 0;
+
+	/*
 	 * If @p is runnable but not running, its wait started at runnable_at,
 	 * which ops_dequeue() didn't reset. Leaving the scheduler ends the wait.
 	 * Reset runnable_at the next time @p is enqueued on SCX, so that the
