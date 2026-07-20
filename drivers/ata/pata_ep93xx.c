@@ -665,8 +665,10 @@ static void ep93xx_pata_dma_init(struct ep93xx_pata_data *drv_data)
 	drv_data->dma_rx_data.name = "ep93xx-pata-rx";
 	drv_data->dma_rx_channel = dma_request_channel(mask,
 		ep93xx_pata_dma_filter, &drv_data->dma_rx_data);
-	if (!drv_data->dma_rx_channel)
+	if (!drv_data->dma_rx_channel) {
+		dev_warn(&pdev->dev, "rx DMA unavailable, using PIO\n");
 		return;
+	}
 
 	drv_data->dma_tx_data.port = EP93XX_DMA_IDE;
 	drv_data->dma_tx_data.direction = DMA_MEM_TO_DEV;
@@ -674,7 +676,9 @@ static void ep93xx_pata_dma_init(struct ep93xx_pata_data *drv_data)
 	drv_data->dma_tx_channel = dma_request_channel(mask,
 		ep93xx_pata_dma_filter, &drv_data->dma_tx_data);
 	if (!drv_data->dma_tx_channel) {
+		dev_warn(&pdev->dev, "tx DMA unavailable, using PIO\n");
 		dma_release_channel(drv_data->dma_rx_channel);
+		drv_data->dma_rx_channel = NULL;
 		return;
 	}
 
@@ -684,7 +688,8 @@ static void ep93xx_pata_dma_init(struct ep93xx_pata_data *drv_data)
 	conf.src_addr = drv_data->udma_in_phys;
 	conf.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	if (dmaengine_slave_config(drv_data->dma_rx_channel, &conf)) {
-		dev_err(&pdev->dev, "failed to configure rx dma channel\n");
+		dev_warn(&pdev->dev,
+			 "failed to configure rx dma channel, using PIO\n");
 		ep93xx_pata_release_dma(drv_data);
 		return;
 	}
@@ -695,7 +700,8 @@ static void ep93xx_pata_dma_init(struct ep93xx_pata_data *drv_data)
 	conf.dst_addr = drv_data->udma_out_phys;
 	conf.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	if (dmaengine_slave_config(drv_data->dma_tx_channel, &conf)) {
-		dev_err(&pdev->dev, "failed to configure tx dma channel\n");
+		dev_warn(&pdev->dev,
+			 "failed to configure tx dma channel, using PIO\n");
 		ep93xx_pata_release_dma(drv_data);
 	}
 }
