@@ -490,13 +490,15 @@ static int exfat_add_entry(struct inode *inode, const char *path,
 		struct exfat_chain *p_dir, unsigned int type,
 		struct exfat_dir_entry *info)
 {
-	int ret, dentry, num_entries;
+	int ret, dentry, num_entries, cleanup_ret;
 	struct super_block *sb = inode->i_sb;
 	struct exfat_sb_info *sbi = EXFAT_SB(sb);
 	struct exfat_uni_name uniname;
 	struct exfat_chain clu;
+	struct exfat_entry_set_cache es;
 	int clu_size = 0;
 	unsigned int start_clu = EXFAT_FREE_CLUSTER;
+	bool dir_allocated = false;
 
 	ret = exfat_resolve_path(inode, path, &uniname);
 	if (ret)
@@ -521,6 +523,7 @@ static int exfat_add_entry(struct inode *inode, const char *path,
 			goto out;
 		start_clu = clu.dir;
 		clu_size = sbi->cluster_size;
+		dir_allocated = true;
 	}
 
 	/* update the directory entry */
@@ -530,12 +533,12 @@ static int exfat_add_entry(struct inode *inode, const char *path,
 	ret = exfat_init_dir_entry(inode, p_dir, dentry, type,
 		start_clu, clu_size);
 	if (ret)
-		goto out;
+		goto cleanup;
 
 	ret = exfat_init_ext_entry(inode, p_dir, dentry, num_entries, &uniname,
 		NULL, 0);
 	if (ret)
-		goto out;
+		goto cleanup;
 
 	info->dir = *p_dir;
 	info->entry = dentry;
@@ -561,6 +564,25 @@ static int exfat_add_entry(struct inode *inode, const char *path,
 	memset(&info->crtime, 0, sizeof(info->crtime));
 	memset(&info->mtime, 0, sizeof(info->mtime));
 	memset(&info->atime, 0, sizeof(info->atime));
+	goto out;
+
+cleanup:
+	cleanup_ret = exfat_get_dentry_set(&es, sb, p_dir,
+					   dentry, ES_ALL_ENTRIES);
+	if (!cleanup_ret) {
+		cleanup_ret = exfat_remove_entries(inode, p_dir, dentry, 0,
+						   num_entries, false);
+		if (!cleanup_ret) {
+			es.modified = true;
+			cleanup_ret = exfat_put_dentry_set(&es,
+							   IS_DIRSYNC(inode));
+		} else {
+			exfat_put_dentry_set(&es, false);
+		}
+	}
+
+	if (!cleanup_ret && dir_allocated)
+		exfat_free_cluster(inode, &clu);
 out:
 	return ret;
 }
