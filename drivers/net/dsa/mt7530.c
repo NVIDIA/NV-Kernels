@@ -102,6 +102,10 @@ core_read_mmd_indirect(struct mt7530_priv *priv, int prtad, int devad)
 
 	/* Read the content of the MMD's selected register */
 	value = bus->read(bus, 0, MII_MMD_DATA);
+	if (value < 0) {
+		ret = value;
+		goto err;
+	}
 
 	return value;
 err:
@@ -168,15 +172,19 @@ core_write(struct mt7530_priv *priv, u32 reg, u32 val)
 static void
 core_rmw(struct mt7530_priv *priv, u32 reg, u32 mask, u32 set)
 {
-	u32 val;
+	int val;
 
 	mt7530_mutex_lock(priv);
 
 	val = core_read_mmd_indirect(priv, reg, MDIO_MMD_VEND2);
+	if (val < 0)
+		goto out;
+
 	val &= ~mask;
 	val |= set;
 	core_write_mmd_indirect(priv, reg, MDIO_MMD_VEND2, val);
 
+out:
 	mt7530_mutex_unlock(priv);
 }
 
