@@ -1303,10 +1303,8 @@ static void __ris_msmon_read_locked(struct mon_read *m)
 		m->err = -EINVAL;
 	}
 
-	if (nrdy) {
-		msc->nrdy_retry_count++;
+	if (nrdy)
 		m->err = -EBUSY;
-	}
 
 	if (m->err)
 		return;
@@ -2862,7 +2860,6 @@ static void mpam_debugfs_setup(void)
 		debugfs_create_u32("fw_id", 0400, d, &msc->pdev->id);
 		debugfs_create_x32("iface", 0400, d, &msc->iface);
 		debugfs_create_x32("mpamf_iidr", 0400, d, &msc->iidr);
-		debugfs_create_x64("nrdy_retry_count", 0400, d, &msc->nrdy_retry_count);
 		list_for_each_entry(ris, &msc->ris, msc_list)
 			mpam_debugfs_setup_ris(ris);
 	}
