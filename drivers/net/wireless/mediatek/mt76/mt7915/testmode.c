@@ -415,7 +415,7 @@ mt7915_tm_init(struct mt7915_phy *phy, bool en)
 	mt7915_tm_set_trx(phy, TM_MAC_TXRX, !en);
 
 	mt7915_mcu_add_bss_info(phy, phy->monitor_vif, en);
-	mt7915_mcu_add_sta(dev, phy->monitor_vif, NULL, en);
+	mt7915_mcu_add_sta(dev, phy->monitor_vif, NULL, en, false);
 
 	if (!en)
 		mt7915_tm_set_tam_arb(phy, en, 0);
