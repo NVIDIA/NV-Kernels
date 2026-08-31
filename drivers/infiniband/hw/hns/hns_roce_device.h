@@ -641,6 +641,7 @@ struct hns_roce_qp {
 	enum hns_roce_cong_type	cong_type;
 	spinlock_t flush_lock;
 	struct hns_roce_dip *dip;
+	bool ud_sl_set;
 };
 
 struct hns_roce_ib_iboe {
