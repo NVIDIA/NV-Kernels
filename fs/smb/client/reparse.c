@@ -356,6 +356,7 @@ bool cifs_reparse_point_to_fattr(struct cifs_sb_info *cifs_sb,
 {
 	struct reparse_nfs_data_buffer *buf = (struct reparse_nfs_data_buffer *)data->reparse.buf;
 	u32 tag = data->reparse.tag;
+	umode_t ftype;
 
 	if (tag == IO_REPARSE_TAG_NFS && buf) {
 		if (le16_to_cpu(buf->ReparseDataLength) < sizeof(buf->InodeType))
@@ -364,28 +365,29 @@ bool cifs_reparse_point_to_fattr(struct cifs_sb_info *cifs_sb,
 		case NFS_SPECFILE_CHR:
 			if (le16_to_cpu(buf->ReparseDataLength) != sizeof(buf->InodeType) + 8)
 				return false;
-			fattr->cf_mode |= S_IFCHR;
+			ftype = S_IFCHR;
 			fattr->cf_rdev = reparse_nfs_mkdev(buf);
 			break;
 		case NFS_SPECFILE_BLK:
 			if (le16_to_cpu(buf->ReparseDataLength) != sizeof(buf->InodeType) + 8)
 				return false;
-			fattr->cf_mode |= S_IFBLK;
+			ftype = S_IFBLK;
 			fattr->cf_rdev = reparse_nfs_mkdev(buf);
 			break;
 		case NFS_SPECFILE_FIFO:
-			fattr->cf_mode |= S_IFIFO;
+			ftype = S_IFIFO;
 			break;
 		case NFS_SPECFILE_SOCK:
-			fattr->cf_mode |= S_IFSOCK;
+			ftype = S_IFSOCK;
 			break;
 		case NFS_SPECFILE_LNK:
-			fattr->cf_mode |= S_IFLNK;
+			ftype = S_IFLNK;
 			break;
 		default:
 			WARN_ON_ONCE(1);
 			return false;
 		}
+		fattr->cf_mode = (fattr->cf_mode & ~S_IFMT) | ftype;
 		goto out;
 	}
 
