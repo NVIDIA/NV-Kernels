@@ -8,6 +8,7 @@
 #include <linux/platform_device.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/debugfs.h>
 
@@ -33,6 +34,8 @@ struct pmic_pdcharger_ulog_hdr {
 struct pmic_pdcharger_ulog {
 	struct rpmsg_device *rpdev;
 	struct delayed_work ulog_work;
+	spinlock_t lock;	/* protects @stopping */
+	bool stopping;
 };
 
 struct get_ulog_req_msg {
@@ -103,13 +106,23 @@ static int pmic_pdcharger_ulog_rpmsg_callback(struct rpmsg_device *rpdev, void *
 {
 	struct pmic_pdcharger_ulog *pg = dev_get_drvdata(&rpdev->dev);
 	struct pmic_pdcharger_ulog_hdr *hdr = data;
+	unsigned long flags;
 	u32 opcode;
 
 	opcode = le32_to_cpu(hdr->opcode);
 
 	switch (opcode) {
 	case GET_CHG_ULOG_REQ:
-		schedule_delayed_work(&pg->ulog_work, msecs_to_jiffies(LOG_DEFAULT_TIME_MS));
+		/*
+		 * The endpoint stays alive until after ->remove() returns, so a
+		 * response can still arrive while the device is being removed.
+		 * Do not rearm the worker once remove has started.
+		 */
+		spin_lock_irqsave(&pg->lock, flags);
+		if (!pg->stopping)
+			schedule_delayed_work(&pg->ulog_work,
+					      msecs_to_jiffies(LOG_DEFAULT_TIME_MS));
+		spin_unlock_irqrestore(&pg->lock, flags);
 		pmic_pdcharger_ulog_handle_message(pg, data, len);
 		break;
 	default:
@@ -130,6 +143,7 @@ static int pmic_pdcharger_ulog_rpmsg_probe(struct rpmsg_device *rpdev)
 		return -ENOMEM;
 
 	pg->rpdev = rpdev;
+	spin_lock_init(&pg->lock);
 	INIT_DELAYED_WORK(&pg->ulog_work, pmic_pdcharger_ulog_work);
 
 	dev_set_drvdata(dev, pg);
@@ -142,6 +156,14 @@ static int pmic_pdcharger_ulog_rpmsg_probe(struct rpmsg_device *rpdev)
 static void pmic_pdcharger_ulog_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct pmic_pdcharger_ulog *pg = dev_get_drvdata(&rpdev->dev);
+
+	/*
+	 * Reject requeue attempts from late RPMsg responses before draining
+	 * the worker, so it cannot be queued again after this returns.
+	 */
+	spin_lock_irq(&pg->lock);
+	pg->stopping = true;
+	spin_unlock_irq(&pg->lock);
 
 	cancel_delayed_work_sync(&pg->ulog_work);
 }
