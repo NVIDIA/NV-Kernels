@@ -6038,6 +6038,8 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 	/* prevent another thread from changing buffer sizes */
 	guard(mutex)(&buffer->mutex);
 
+	guard(cpus_read_lock)();
+
 	old_order = buffer->subbuf_order;
 	if (old_order == order)
 		return 0;
