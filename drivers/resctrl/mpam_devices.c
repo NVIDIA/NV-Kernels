@@ -2041,29 +2041,28 @@ static int mpam_restore_mbwu_state(void *_ris)
 	struct mpam_class *class = ris->vmsc->comp->class;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
-		mbwu_state = &ris->mbwu_state[i];
+		struct mon_read mbwu_arg;
 
-		if (ris->mbwu_state[i].enabled) {
-			struct mon_read mbwu_arg = {
-				.ris = ris,
-				.ctx = &ris->mbwu_state[i].cfg,
-				.type = mpam_msmon_choose_counter(class),
-				.val = &val,
-			};
+		{
+			ACQUIRE(mon_sel_lock, guard)(msc);
 
-			{
-				ACQUIRE(mon_sel_lock, guard)(msc);
+			if (ACQUIRE_ERR(mon_sel_lock, &guard))
+				return -EIO;
 
-				if (ACQUIRE_ERR(mon_sel_lock, &guard))
-					return -EIO;
+			mbwu_state = &ris->mbwu_state[i];
+			if (!mbwu_state->enabled)
+				continue;
 
-				mbwu_state->reset_on_next_read = true;
-			}
-
-			__ris_msmon_read(&mbwu_arg);
-			if (mbwu_arg.err && mbwu_arg.err != -EBUSY)
-				return mbwu_arg.err;
+			mbwu_arg.ris = ris;
+			mbwu_arg.ctx = &mbwu_state->cfg;
+			mbwu_arg.type = mpam_msmon_choose_counter(class);
+			mbwu_arg.val = &val;
+			mbwu_state->reset_on_next_read = true;
 		}
+
+		__ris_msmon_read(&mbwu_arg);
+		if (mbwu_arg.err && mbwu_arg.err != -EBUSY)
+			return mbwu_arg.err;
 	}
 
 	return 0;
@@ -2083,14 +2082,14 @@ static int mpam_save_mbwu_state(void *arg)
 	struct mpam_class *class = ris->vmsc->comp->class;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
-		mbwu_state = &ris->mbwu_state[i];
-		cfg = &mbwu_state->cfg;
-
 		{
 			ACQUIRE(mon_sel_lock, guard)(msc);
 
 			if (ACQUIRE_ERR(mon_sel_lock, &guard))
 				return -EIO;
+
+			mbwu_state = &ris->mbwu_state[i];
+			cfg = &mbwu_state->cfg;
 
 			mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, i) |
 				  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
