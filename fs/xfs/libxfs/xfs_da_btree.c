@@ -23,6 +23,7 @@
 #include "xfs_buf_item.h"
 #include "xfs_log.h"
 #include "xfs_errortag.h"
+#include "xfs_health.h"
 
 /*
  * xfs_da_btree.c
@@ -1693,6 +1694,25 @@ xfs_da3_node_lookup_int(
 			return -EFSCORRUPTED;
 		} else
 			expected_level--;
+
+		/*
+		 * The node verifier cannot tell whether this block belongs to
+		 * the directory or the attribute tree, so it only bounds the
+		 * entry count against the larger of the two geometries.  Here
+		 * args->geo is the geometry of the fork we are actually
+		 * searching, so reject a count that would walk btree[] off the
+		 * end of this node buffer.
+		 */
+		if (nodehdr.count > args->geo->node_ents) {
+			xfs_buf_mark_corrupt(blk->bp);
+			if (args->whichfork == XFS_DATA_FORK)
+				xfs_inode_mark_sick(args->dp, XFS_SICK_INO_DIR);
+			else if (args->whichfork == XFS_ATTR_FORK)
+				xfs_inode_mark_sick(args->dp, XFS_SICK_INO_XATTR);
+			else
+				ASSERT(0);
+			return -EFSCORRUPTED;
+		}
 
 		max = nodehdr.count;
 		blk->hashval = be32_to_cpu(btree[max - 1].hashval);
