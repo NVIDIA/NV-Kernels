@@ -687,6 +687,7 @@ static void vf_update_device_info(struct xe_device *xe)
 	xe->info.has_heci_cscfi = 0;
 	xe->info.has_heci_gscfi = 0;
 	xe->info.has_late_bind = 0;
+	xe->info.has_device_uid = false;
 	xe->info.skip_guc_pc = 1;
 	xe->info.skip_pcode = 1;
 }
@@ -863,12 +864,20 @@ static void xe_device_wedged_fini(struct drm_device *drm, void *arg)
 		xe_pm_runtime_put(xe);
 }
 
+static void xe_uid_probe(struct xe_device *xe)
+{
+	if (xe->info.has_device_uid)
+		xe->device_uid = xe_mmio_read64_2x32(xe_root_tile_mmio(xe), CRI_DEVICE_UID);
+}
+
 int xe_device_probe(struct xe_device *xe)
 {
 	struct xe_tile *tile;
 	struct xe_gt *gt;
 	int err;
 	u8 id;
+
+	xe_uid_probe(xe);
 
 	xe_pat_init_early(xe);
 
