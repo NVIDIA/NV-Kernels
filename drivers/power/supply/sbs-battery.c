@@ -212,6 +212,8 @@ struct sbs_info {
 	u32				i2c_retry_count;
 	u32				poll_retry_count;
 	struct delayed_work		work;
+	spinlock_t			poll_lock;	/* protects poll_disabled */
+	bool				poll_disabled;
 	struct mutex			mode_lock;
 	u32				flags;
 	int				technology;
@@ -1059,6 +1061,30 @@ static void sbs_alert(struct i2c_client *client, enum i2c_alert_protocol prot,
 	sbs_supply_changed(i2c_get_clientdata(client));
 }
 
+/* Queue the poll work unless polling has been disabled for teardown. */
+static void sbs_schedule_poll(struct sbs_info *chip)
+{
+	spin_lock(&chip->poll_lock);
+	if (!chip->poll_disabled)
+		schedule_delayed_work(&chip->work, HZ);
+	spin_unlock(&chip->poll_lock);
+}
+
+static void sbs_disable_work(void *data)
+{
+	struct sbs_info *chip = data;
+
+	/*
+	 * Mark polling disabled before draining it so that neither the poll
+	 * work itself nor sbs_external_power_changed() can rearm it afterwards.
+	 */
+	spin_lock(&chip->poll_lock);
+	chip->poll_disabled = true;
+	spin_unlock(&chip->poll_lock);
+
+	cancel_delayed_work_sync(&chip->work);
+}
+
 static void sbs_external_power_changed(struct power_supply *psy)
 {
 	struct sbs_info *chip = power_supply_get_drvdata(psy);
@@ -1066,7 +1092,7 @@ static void sbs_external_power_changed(struct power_supply *psy)
 	/* cancel outstanding work */
 	cancel_delayed_work_sync(&chip->work);
 
-	schedule_delayed_work(&chip->work, HZ);
+	sbs_schedule_poll(chip);
 	chip->poll_time = chip->poll_retry_count;
 }
 
@@ -1099,7 +1125,7 @@ static void sbs_delayed_work(struct work_struct *work)
 		return;
 	}
 	if (chip->poll_time > 0) {
-		schedule_delayed_work(&chip->work, HZ);
+		sbs_schedule_poll(chip);
 		chip->poll_time--;
 		return;
 	}
@@ -1143,6 +1169,7 @@ static int sbs_probe(struct i2c_client *client)
 	chip->last_state = POWER_SUPPLY_STATUS_UNKNOWN;
 	sbs_invalidate_cached_props(chip);
 	mutex_init(&chip->mode_lock);
+	spin_lock_init(&chip->poll_lock);
 
 	/* use pdata if available, fall back to DT properties,
 	 * or hardcoded defaults if not
@@ -1198,6 +1225,14 @@ static int sbs_probe(struct i2c_client *client)
 	if (IS_ERR(chip->power_supply))
 		return dev_err_probe(&client->dev, PTR_ERR(chip->power_supply),
 				     "Failed to register power supply\n");
+
+	/*
+	 * Registered after the power supply so that it runs before the supply
+	 * is unregistered on teardown.
+	 */
+	rc = devm_add_action_or_reset(&client->dev, sbs_disable_work, chip);
+	if (rc)
+		return rc;
 
 	if (!chip->gpio_detect)
 		goto out;
