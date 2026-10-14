@@ -277,7 +277,7 @@ __kmem_cache_alias(const char *name, unsigned int size, unsigned int align,
  * @usersize: Usercopy region size
  * @ctor: A constructor for the objects.
  *
- * Cannot be called within a interrupt, but can be interrupted.
+ * Cannot be called within an interrupt, but can be interrupted.
  * The @ctor is run when new pages are allocated by the cache.
  *
  * Commonly used @flags:
@@ -403,7 +403,7 @@ EXPORT_SYMBOL(kmem_cache_create_usercopy);
  *         in the description below.
  * @ctor: A constructor for the objects.
  *
- * Cannot be called within a interrupt, but can be interrupted.
+ * Cannot be called within an interrupt, but can be interrupted.
  * The @ctor is run when new pages are allocated by the cache.
  *
  * Commonly used @flags:
