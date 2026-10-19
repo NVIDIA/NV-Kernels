@@ -1030,7 +1030,7 @@ skip_epp:
 	wrmsrl_on_cpu(cpu, MSR_HWP_REQUEST, value);
 }
 
-static void intel_pstate_disable_hwp_interrupt(struct cpudata *cpudata);
+static bool intel_pstate_disable_hwp_interrupt(struct cpudata *cpudata);
 
 static void intel_pstate_hwp_offline(struct cpudata *cpu)
 {
@@ -1673,20 +1673,24 @@ ack_intr:
 	raw_spin_unlock_irqrestore(&hwp_notify_lock, flags);
 }
 
-static void intel_pstate_disable_hwp_interrupt(struct cpudata *cpudata)
+static bool intel_pstate_disable_hwp_interrupt(struct cpudata *cpudata)
 {
 	unsigned long flags;
+	bool cancel_work;
 
 	if (!boot_cpu_has(X86_FEATURE_HWP_NOTIFY))
-		return;
+		return false;
 
 	/* wrmsrl_on_cpu has to be outside spinlock as this can result in IPC */
 	wrmsrl_on_cpu(cpudata->cpu, MSR_HWP_INTERRUPT, 0x00);
 
 	raw_spin_lock_irqsave(&hwp_notify_lock, flags);
-	if (cpumask_test_and_clear_cpu(cpudata->cpu, &hwp_intr_enable_mask))
+	cancel_work = cpumask_test_and_clear_cpu(cpudata->cpu, &hwp_intr_enable_mask);
+	if (cancel_work)
 		cancel_delayed_work(&cpudata->hwp_notify_work);
 	raw_spin_unlock_irqrestore(&hwp_notify_lock, flags);
+
+	return cancel_work;
 }
 
 #define HWP_GUARANTEED_PERF_CHANGE_REQ BIT(0)
@@ -3130,6 +3134,9 @@ static void intel_pstate_driver_cleanup(void)
 		if (all_cpu_data[cpu]) {
 			if (intel_pstate_driver == &intel_pstate)
 				intel_pstate_clear_update_util_hook(cpu);
+
+			if (intel_pstate_disable_hwp_interrupt(all_cpu_data[cpu]))
+				cancel_delayed_work_sync(&all_cpu_data[cpu]->hwp_notify_work);
 
 			raw_spin_lock(&hwp_notify_lock);
 			kfree(all_cpu_data[cpu]);
