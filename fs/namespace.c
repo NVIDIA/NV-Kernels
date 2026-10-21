@@ -5206,6 +5206,8 @@ static ssize_t do_listmount(u64 mnt_parent_id, u64 last_mnt_id, u64 *mnt_ids,
 
 	if (!last_mnt_id)
 		first = node_to_mount(rb_first(&ns->mounts));
+	else if (last_mnt_id == U64_MAX)
+		first = NULL; /* nothing comes after the largest id */
 	else
 		first = mnt_find_id_at(ns, last_mnt_id + 1);
 
