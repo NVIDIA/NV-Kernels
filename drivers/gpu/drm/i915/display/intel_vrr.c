@@ -14,6 +14,7 @@
 #include "intel_dmc_regs.h"
 #include "intel_dp.h"
 #include "intel_psr.h"
+#include "intel_step.h"
 #include "intel_vrr.h"
 #include "intel_vrr_regs.h"
 #include "skl_prefill.h"
@@ -1072,7 +1073,9 @@ void intel_vrr_get_config(struct intel_crtc_state *crtc_state)
 		 * filled with crtc_vtotal, use TRAN_VRR_VMIN to get the vtotal for
 		 * adjusted_mode.
 		 */
-		if (intel_vrr_always_use_vrr_tg(display))
+		if (intel_vrr_always_use_vrr_tg(display) &&
+		    (!display->platform.novalake ||
+		     IS_DISPLAY_STEP(display, STEP_A0, STEP_B0)))
 			crtc_state->hw.adjusted_mode.crtc_vtotal =
 				intel_vrr_vmin_vtotal(crtc_state);
 

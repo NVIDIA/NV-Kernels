@@ -119,6 +119,7 @@
 #include "intel_psr_regs.h"
 #include "intel_sdvo.h"
 #include "intel_snps_phy.h"
+#include "intel_step.h"
 #include "intel_tc.h"
 #include "intel_tdf.h"
 #include "intel_tv.h"
@@ -2717,7 +2718,9 @@ static void intel_set_transcoder_timings(const struct intel_crtc_state *crtc_sta
 	 * be deprecated in upcoming platforms, avoid writing these bits for the
 	 * platforms that do not use legacy Timing Generator.
 	 */
-	if (intel_vrr_always_use_vrr_tg(display))
+	if (intel_vrr_always_use_vrr_tg(display) &&
+	    (!display->platform.novalake ||
+	     IS_DISPLAY_STEP(display, STEP_A0, STEP_B0)))
 		crtc_vtotal = 1;
 
 	intel_de_write(display, TRANS_VTOTAL(display, cpu_transcoder),
@@ -2802,7 +2805,9 @@ static void intel_set_transcoder_timings_lrr(const struct intel_crtc_state *crtc
 	 * be deprecated in upcoming platforms, avoid writing these bits for the
 	 * platforms that do not use legacy Timing Generator.
 	 */
-	if (intel_vrr_always_use_vrr_tg(display))
+	if (intel_vrr_always_use_vrr_tg(display) &&
+	    (!display->platform.novalake ||
+	     IS_DISPLAY_STEP(display, STEP_A0, STEP_B0)))
 		crtc_vtotal = 1;
 
 	/*
