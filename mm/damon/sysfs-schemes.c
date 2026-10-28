@@ -1902,15 +1902,18 @@ static void damos_sysfs_set_quota_score(
 	quota->get_score = NULL;
 	quota->get_score_arg = (void *)0;
 	for (i = 0; i < sysfs_goals->nr; i++) {
+		unsigned long target_value;
+
 		sysfs_goal = sysfs_goals->goals_arr[i];
-		if (!sysfs_goal->target_value)
+		target_value = READ_ONCE(sysfs_goal->target_value);
+		if (!target_value)
 			continue;
 
 		/* Higher score makes scheme less aggressive */
 		quota->get_score_arg = (void *)max(
 				(unsigned long)quota->get_score_arg,
 				sysfs_goal->current_value * 10000 /
-				sysfs_goal->target_value);
+					target_value);
 		quota->get_score = damos_sysfs_get_quota_score;
 	}
 }
