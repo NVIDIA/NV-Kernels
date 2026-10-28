@@ -363,7 +363,8 @@ static u16 nvmet_bdev_discard_range(struct nvmet_req *req,
 
 	ret = __blkdev_issue_discard(ns->bdev,
 			nvmet_lba_to_sect(ns, range->slba),
-			le32_to_cpu(range->nlb) << (ns->blksize_shift - 9),
+			(sector_t)le32_to_cpu(range->nlb) <<
+			(ns->blksize_shift - 9),
 			GFP_KERNEL, bio);
 	if (ret && ret != -EOPNOTSUPP) {
 		req->error_slba = le64_to_cpu(range->slba);
