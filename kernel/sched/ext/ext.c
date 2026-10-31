@@ -2189,11 +2189,23 @@ static inline void maybe_queue_balance_callback(struct rq *rq)
 	rq->scx.flags &= ~SCX_RQ_BAL_CB_PENDING;
 }
 
-static int balance_one(struct rq *rq, struct task_struct *prev)
+enum scx_balance_result {
+	SCX_BALANCE_NONE,
+	SCX_BALANCE_TASKS,
+	SCX_BALANCE_RETRY,
+};
+
+static inline bool scx_dsp_prev_stale(struct rq *rq, struct task_struct *prev)
+{
+	return (sched_proxy_exec() || sched_core_enabled(rq)) &&
+		unlikely(prev != rq->donor);
+}
+
+static enum scx_balance_result
+balance_one(struct rq *rq, struct task_struct *prev)
 {
 	struct scx_sched *sch = scx_root;
 	struct scx_dsp_ctx *dspc = this_cpu_ptr(scx_dsp_ctx);
-	bool prev_on_scx = prev->sched_class == &ext_sched_class;
 	bool prev_on_rq = prev->scx.flags & SCX_TASK_QUEUED;
 	int nr_loops = SCX_DSP_MAX_LOOPS;
 
@@ -2215,7 +2227,11 @@ static int balance_one(struct rq *rq, struct task_struct *prev)
 		rq->scx.cpu_released = false;
 	}
 
-	if (prev_on_scx) {
+	/* the callback may have dropped the rq lock */
+	if (scx_dsp_prev_stale(rq, prev))
+		goto retry;
+
+	if (prev->sched_class == &ext_sched_class) {
 		update_curr_scx(rq);
 
 		/*
@@ -2270,10 +2286,19 @@ static int balance_one(struct rq *rq, struct task_struct *prev)
 	do {
 		dspc->nr_tasks = 0;
 
+		/* the dispatch so far may have dropped the rq lock */
+		if (scx_dsp_prev_stale(rq, prev))
+			goto retry;
+
 		SCX_CALL_OP(sch, SCX_KF_DISPATCH, dispatch, rq,
-			    cpu_of(rq), prev_on_scx ? prev : NULL);
+			    cpu_of(rq),
+			    prev->sched_class == &ext_sched_class ? prev : NULL);
 
 		flush_dispatch_buf(sch, rq);
+
+		/* ops.dispatch() and the flush may have dropped the rq lock */
+		if (scx_dsp_prev_stale(rq, prev))
+			goto retry;
 
 		if (prev_on_rq && prev->scx.slice) {
 			rq->scx.flags |= SCX_RQ_BAL_KEEP;
@@ -2311,11 +2336,15 @@ no_tasks:
 		goto has_tasks;
 	}
 	rq->scx.flags &= ~SCX_RQ_IN_BALANCE;
-	return false;
+	return SCX_BALANCE_NONE;
 
 has_tasks:
 	rq->scx.flags &= ~SCX_RQ_IN_BALANCE;
-	return true;
+	return SCX_BALANCE_TASKS;
+
+retry:
+	rq->scx.flags &= ~(SCX_RQ_IN_BALANCE | SCX_RQ_BAL_KEEP);
+	return SCX_BALANCE_RETRY;
 }
 
 static void process_ddsp_deferred_locals(struct rq *rq)
@@ -2585,7 +2614,8 @@ static struct task_struct *first_local_task(struct rq *rq)
 static struct task_struct *
 do_pick_task_scx(struct rq *rq, struct rq_flags *rf, bool force_scx)
 {
-	struct task_struct *prev = rq->curr;
+	struct task_struct *prev = rq->donor;
+	enum scx_balance_result balance_result;
 	bool core_sched = sched_core_enabled(rq);
 	bool keep_prev;
 	struct task_struct *p;
@@ -2596,7 +2626,7 @@ do_pick_task_scx(struct rq *rq, struct rq_flags *rf, bool force_scx)
 	rq_modified_begin(rq, &ext_sched_class);
 
 	rq_unpin_lock(rq, rf);
-	balance_one(rq, prev);
+	balance_result = balance_one(rq, prev);
 	rq_repin_lock(rq, rf);
 
 	/*
@@ -2609,6 +2639,13 @@ do_pick_task_scx(struct rq *rq, struct rq_flags *rf, bool force_scx)
 	    unlikely(rq->scx.flags & SCX_RQ_BAL_CB_PENDING)) {
 		rq->scx.flags &= ~SCX_RQ_BAL_CB_PENDING;
 		schedule_deferred(rq);
+	}
+
+	/* balance_one() may have dropped the rq lock */
+	if (balance_result == SCX_BALANCE_RETRY ||
+	    scx_dsp_prev_stale(rq, prev)) {
+		p = RETRY_TASK;
+		goto out;
 	}
 
 	/*
