@@ -104,6 +104,8 @@ retry_userptr:
 	/* Lock VM and BOs dma-resv */
 	xe_validation_ctx_init(&ctx, &vm->xe->val, &exec, (struct xe_val_flags) {});
 	drm_exec_until_all_locked(&exec) {
+		struct xe_bo *bo = xe_vma_bo(vma);
+
 		err = xe_pagefault_begin(&exec, vma, tile->mem.vram,
 					 needs_vram == 1);
 		drm_exec_retry_on_contention(&exec);
@@ -120,6 +122,10 @@ retry_userptr:
 			err = PTR_ERR(fence);
 			xe_validation_retry_on_oom(&ctx, &err);
 			goto unlock_dma_resv;
+		}
+
+		if (bo) {
+			ttm_bo_move_to_lru_tail_unlocked(&bo->ttm);
 		}
 	}
 
