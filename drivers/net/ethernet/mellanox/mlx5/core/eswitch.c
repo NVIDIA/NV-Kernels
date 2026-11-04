@@ -1331,12 +1331,8 @@ int mlx5_esw_host_pf_enable_hca(struct mlx5_core_dev *dev)
 	struct mlx5_vport *vport;
 	int err;
 
-	if (!mlx5_core_is_ecpf(dev) || !mlx5_esw_allowed(esw))
+	if (!mlx5_core_is_ecpf(dev))
 		return 0;
-
-	vport = mlx5_eswitch_get_vport(esw, MLX5_VPORT_PF);
-	if (IS_ERR(vport))
-		return PTR_ERR(vport);
 
 	/* Once vport and representor are ready, take out the external host PF
 	 * out of initializing state. Enabling HCA clears the iser->initializing
@@ -1346,7 +1342,11 @@ int mlx5_esw_host_pf_enable_hca(struct mlx5_core_dev *dev)
 	if (err)
 		return err;
 
-	vport->pf_activated = true;
+	if (mlx5_esw_allowed(esw)) {
+		vport = mlx5_eswitch_get_vport(esw, MLX5_VPORT_PF);
+		if (!IS_ERR(vport))
+			vport->pf_activated = true;
+	}
 
 	return 0;
 }
@@ -1357,18 +1357,18 @@ int mlx5_esw_host_pf_disable_hca(struct mlx5_core_dev *dev)
 	struct mlx5_vport *vport;
 	int err;
 
-	if (!mlx5_core_is_ecpf(dev) || !mlx5_esw_allowed(esw))
+	if (!mlx5_core_is_ecpf(dev))
 		return 0;
-
-	vport = mlx5_eswitch_get_vport(esw, MLX5_VPORT_PF);
-	if (IS_ERR(vport))
-		return PTR_ERR(vport);
 
 	err = mlx5_cmd_host_pf_disable_hca(dev);
 	if (err)
 		return err;
 
-	vport->pf_activated = false;
+	if (mlx5_esw_allowed(esw)) {
+		vport = mlx5_eswitch_get_vport(esw, MLX5_VPORT_PF);
+		if (!IS_ERR(vport))
+			vport->pf_activated = false;
+	}
 
 	return 0;
 }
