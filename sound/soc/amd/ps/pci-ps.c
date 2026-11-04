@@ -706,6 +706,8 @@ static void snd_acp63_remove(struct pci_dev *pci)
 	int ret, index;
 
 	adata = pci_get_drvdata(pci);
+	acp63_disable_interrupts(adata->acp63_base);
+	devm_free_irq(&pci->dev, pci->irq, adata);
 	for (index = 0; index < adata->pdev_count; index++)
 		platform_device_unregister(adata->pdev[index]);
 	ret = acp63_deinit(adata->acp63_base, &pci->dev);
