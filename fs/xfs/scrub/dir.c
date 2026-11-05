@@ -144,6 +144,74 @@ out:
 	return error;
 }
 
+/*
+ * Deal with an unused directory entry.  Returns a positive number of bytes to
+ * advance in the directory block, zero to stop processing, or -1 if corruption
+ * was found.
+ */
+static int
+xchk_dir_check_unused(
+	struct xchk_da_btree		*ds,
+	struct xfs_buf			*bp,
+	unsigned int			iter_off,
+	unsigned int			end,
+	xfs_dablk_t			rec_bno)
+{
+	struct xfs_dir2_data_unused	*dup = bp->b_addr + iter_off;
+	unsigned int			advance;
+
+	if (iter_off + sizeof(*dup) > end) {
+		xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK, rec_bno);
+		return -1;
+	}
+
+	advance = xfs_dir2_data_unusedsize(be16_to_cpu(dup->length));
+	if (!advance || iter_off + advance > end) {
+		xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK, rec_bno);
+		return -1;
+	}
+
+	return advance;
+}
+
+/*
+ * Check a directory entry.  Returns a positive number of bytes to advance
+ * in the directory block, zero to stop processing, or -1 if corruption was
+ * found.
+ */
+static int
+xchk_dir_check_entry(
+	struct xchk_da_btree		*ds,
+	struct xfs_buf			*bp,
+	unsigned int			iter_off,
+	unsigned int			end,
+	struct xfs_dir2_data_entry	*dent,
+	xfs_dablk_t			rec_bno)
+{
+	struct xfs_dir2_data_entry	*dep = bp->b_addr + iter_off;
+	struct xfs_mount		*mp = ds->state->mp;
+	unsigned int			advance;
+
+	/* must have namelen */
+	advance = offsetof(typeof(*dep), name);
+	if (iter_off + advance >= end) {
+		xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK, rec_bno);
+		return -1;
+	}
+
+	/* Don't walk off the end of the block. */
+	advance = xfs_dir2_data_entsize(mp, dep->namelen);
+	if (!advance || iter_off + advance > end) {
+		xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK, rec_bno);
+		return -1;
+	}
+
+	if (dep == dent)
+		return 0;
+
+	return advance;
+}
+
 /* Scrub a directory btree record. */
 STATIC int
 xchk_dir_rec(
@@ -221,9 +289,8 @@ xchk_dir_rec(
 	}
 	iter_off = geo->data_entry_offset;
 	while (iter_off < end) {
-		struct xfs_dir2_data_entry	*dep = bp->b_addr + iter_off;
 		struct xfs_dir2_data_unused	*dup = bp->b_addr + iter_off;
-		unsigned int			advance;
+		int				advance;
 
 		/* must have freetag */
 		advance = offsetof(typeof(*dup), length);
@@ -232,39 +299,15 @@ xchk_dir_rec(
 			goto out_relse;
 		}
 
-		if (be16_to_cpu(dup->freetag) == XFS_DIR2_DATA_FREE_TAG) {
-			if (iter_off + sizeof(*dup) > end) {
-				xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK,
-						rec_bno);
-				goto out_relse;
-			}
-
-			advance = xfs_dir2_data_unusedsize(be16_to_cpu(dup->length));
-			if (!advance || iter_off + advance > end) {
-				xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK,
-						rec_bno);
-				goto out_relse;
-			}
-
-			iter_off += advance;
-			continue;
-		}
-
-		/* must have namelen */
-		advance = offsetof(typeof(*dep), name);
-		if (iter_off + advance >= end) {
-			xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK, rec_bno);
+		if (dup->freetag == cpu_to_be16(XFS_DIR2_DATA_FREE_TAG))
+			advance = xchk_dir_check_unused(ds, bp, iter_off, end,
+					rec_bno);
+		else
+			advance = xchk_dir_check_entry(ds, bp, iter_off, end,
+					dent, rec_bno);
+		if (advance < 0)
 			goto out_relse;
-		}
-
-		/* Don't walk off the end of the block. */
-		advance = xfs_dir2_data_entsize(mp, dep->namelen);
-		if (!advance || iter_off + advance > end) {
-			xchk_fblock_set_corrupt(ds->sc, XFS_DATA_FORK, rec_bno);
-			goto out_relse;
-		}
-
-		if (dep == dent) {
+		if (!advance) {
 			foundit = true;
 			break;
 		}
