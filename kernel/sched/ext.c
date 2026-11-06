@@ -3280,6 +3280,8 @@ static void scx_exit_task(struct task_struct *p)
 		args.cancelled = true;
 		break;
 	case SCX_TASK_READY:
+		p->scx.dsq_vtime = 0;
+		p->scx.slice = 0;
 		break;
 	case SCX_TASK_ENABLED:
 		scx_disable_task(p);
