@@ -3566,7 +3566,8 @@ int smb2_open(struct ksmbd_work *work)
 	if (file_present && !(req->CreateOptions & FILE_DELETE_ON_CLOSE_LE)) {
 		rc = smb_check_perm_dacl(conn, &path, &daccess,
 					 req->DesiredAccess,
-					 sess->user->uid);
+					 sess->user->uid,
+					 ksmbd_user_authenticated(sess->user));
 		if (rc)
 			goto err_out;
 	}
