@@ -1410,6 +1410,7 @@ static void mt7925_ctx_iter(void *priv, u8 *mac,
 	} else {
 		mt7925_mcu_set_chctx(mvif->phy->mt76, &mvif->mt76, ctx);
 	}
+	mt76_phy_chandef_set(mvif->phy->mt76, &ctx->def);
 }
 
 static void
