@@ -774,6 +774,8 @@ static struct gpio_desc *of_parse_own_gpio(struct device_node *np,
 	ret = of_property_read_u32(chip_np, "#gpio-cells", &tmp);
 	if (ret)
 		return ERR_PTR(ret);
+	if (tmp < 1 || tmp > MAX_PHANDLE_ARGS)
+		return ERR_PTR(-EINVAL);
 
 	gpiospec.np = chip_np;
 	gpiospec.args_count = tmp;
