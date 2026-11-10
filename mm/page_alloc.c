@@ -6438,6 +6438,7 @@ int __alloc_contig_migrate_range(struct compact_control *cc,
 int alloc_contig_range(unsigned long start, unsigned long end,
 		       unsigned migratetype, gfp_t gfp_mask)
 {
+	const unsigned int range_order = ilog2(end - start);
 	unsigned long outer_start, outer_end;
 	int order;
 	int ret = 0;
@@ -6453,6 +6454,15 @@ int alloc_contig_range(unsigned long start, unsigned long end,
 		.alloc_contig = true,
 	};
 	INIT_LIST_HEAD(&cc.migratepages);
+
+	/*
+	 * In contrast to the buddy, we allow for orders here that exceed
+	 * MAX_PAGE_ORDER, so we must manually make sure that we are not
+	 * exceeding the maximum folio order.
+	 */
+	if (WARN_ON_ONCE((gfp_mask & __GFP_COMP) &&
+			 range_order > MAX_FOLIO_ORDER))
+		return -EINVAL;
 
 	/*
 	 * What we do here is we mark all pageblocks in range as
