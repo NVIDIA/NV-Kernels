@@ -3203,7 +3203,19 @@ static int __init amdgpu_init(void)
 	}
 
 	/* let modprobe override vga console setting */
-	return pci_register_driver(&amdgpu_kms_pci_driver);
+	r = pci_register_driver(&amdgpu_kms_pci_driver);
+	if (r)
+		goto error_fini_kfd;
+
+	return 0;
+
+error_fini_kfd:
+	amdgpu_amdkfd_fini();
+	amdgpu_acpi_release();
+	amdgpu_unregister_atpx_handler();
+	amdgpu_sync_fini();
+	amdgpu_userq_fence_slab_fini();
+	return r;
 
 error_fence:
 	amdgpu_sync_fini();
