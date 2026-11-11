@@ -980,7 +980,7 @@ static bool folio_referenced_one(struct folio *folio,
 			bool young = false;
 
 			if (pte_present(pteval) && folio_test_large(folio)) {
-				unsigned long end_addr = pmd_addr_end(address, vma->vm_end);
+				unsigned long end_addr = pte_table_clamped_end(address, vma->vm_end);
 				unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
 
 				nr = folio_pte_batch(folio, pvmw.pte,
