@@ -6513,10 +6513,9 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 		goto out_ptl;
 
 	/* Handle userfault-wp first, before trying to lock more pages */
-	if (userfaultfd_wp(vma) &&
-	    huge_pte_uffd_wp(huge_ptep_get(mm, address, ptep)) &&
+	if (huge_pte_uffd_wp(huge_ptep_get(mm, address, ptep)) &&
 	    (flags & FAULT_FLAG_WRITE) && !huge_pte_write(entry)) {
-		if (!userfaultfd_wp_async(vma)) {
+		if (userfaultfd_wp(vma) && !userfaultfd_wp_async(vma)) {
 			struct vm_fault vmf = {
 				.vma = vma,
 				.address = haddr,
@@ -6534,6 +6533,10 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 			return handle_userfault(&vmf, VM_UFFD_WP);
 		}
 
+		/*
+		 * TODO: fix all cases where uffd PTE bits remain in VMAs that
+		 * are no longer registered with uffd.
+		 */
 		entry = huge_pte_clear_uffd_wp(entry);
 		set_huge_pte_at(mm, haddr, ptep, entry,
 				huge_page_size(hstate_vma(vma)));
