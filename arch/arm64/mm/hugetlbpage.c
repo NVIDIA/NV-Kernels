@@ -428,8 +428,19 @@ int huge_ptep_set_access_flags(struct vm_area_struct *vma,
 
 	VM_WARN_ON(!pte_present(pte));
 
-	if (!pte_cont(pte))
-		return __ptep_set_access_flags(vma, addr, ptep, pte, dirty);
+	if (!pte_cont(pte)) {
+		if (__ptep_set_access_flags(vma, addr, ptep, pte, dirty))
+			return 1;
+
+		/*
+		 * Another CPU may have made the entry writable without
+		 * invalidating our stale read-only TLB entry. To avoid
+		 * indefinitely faulting on this entry, flush it.
+		 */
+		if (dirty)
+			local_flush_tlb_page_nonotify(vma, addr);
+		return 0;
+	}
 
 	ncontig = num_contig_ptes(huge_page_size(hstate_vma(vma)), &pgsize);
 
