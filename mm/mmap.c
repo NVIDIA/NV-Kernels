@@ -2517,6 +2517,17 @@ struct vm_area_struct *vma_merge_extend(struct vma_iterator *vmi,
 {
 	pgoff_t pgoff = vma->vm_pgoff + vma_pages(vma);
 
+	if (vma->vm_flags & (VM_PFNMAP | VM_DONTEXPAND | VM_MIXEDMAP)) {
+		/* Mixed mappings are permitted to be expanded, not merged. */
+		VM_WARN_ON_ONCE(vma->vm_flags & (VM_PFNMAP | VM_DONTEXPAND));
+		VM_WARN_ON_ONCE(!(vma->vm_flags & VM_MIXEDMAP));
+		vma_prev(vmi); /* Reposition to start of VMA. */
+		if (vma_expand(vmi, vma, vma->vm_start, vma->vm_end + delta,
+			       vma->vm_pgoff, NULL))
+			return NULL;
+		return vma;
+	}
+
 	/* vma is specified as prev, so case 1 or 2 will apply. */
 	return vma_merge(vmi, vma->vm_mm, vma, vma->vm_end, vma->vm_end + delta,
 			 vma->vm_flags, vma->anon_vma, vma->vm_file, pgoff,
