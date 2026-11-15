@@ -135,7 +135,7 @@ static int acpi_tad_evaluate_grt(struct device *dev, struct acpi_tad_rt *rt)
 	guard(mutex)(&acpi_tad_aml_lock);
 
 	status = acpi_evaluate_object(handle, "_GRT", NULL, &output);
-	if (ACPI_SUCCESS(status)) {
+	if (ACPI_SUCCESS(status) && output.pointer) {
 		union acpi_object *out_obj;
 
 		out_obj = output.pointer;
