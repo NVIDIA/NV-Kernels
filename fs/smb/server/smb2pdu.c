@@ -3576,7 +3576,7 @@ int smb2_open(struct ksmbd_work *work)
 		rc = smb_check_perm_dacl(conn, &path, &daccess,
 					 req->DesiredAccess,
 					 sess->user->uid,
-					 ksmbd_user_authenticated(sess->user));
+					 ksmbd_user_authenticated(sess->user), false);
 		if (rc)
 			goto err_out;
 	}
