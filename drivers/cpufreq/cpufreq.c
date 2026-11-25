@@ -2423,14 +2423,12 @@ int __cpufreq_driver_target(struct cpufreq_policy *policy,
 
 	/*
 	 * Unless invoking the target callback is forced, skip the update if the
-	 * frequency is not really changing. Drivers with NEED_UPDATE_LIMITS keep
-	 * the existing behavior of receiving unchanged targets.
+	 * frequency is not really changing.
 	 */
 	if (policy->force_target) {
 		/* Avoid forcing the driver callback unnecessarily next time. */
 		policy->force_target = false;
-	} else if (target_freq == policy->cur &&
-		   !(cpufreq_driver->flags & CPUFREQ_NEED_UPDATE_LIMITS)) {
+	} else if (target_freq == policy->cur) {
 		return 0;
 	}
 
@@ -2690,8 +2688,10 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 			      struct cpufreq_governor *new_gov,
 			      unsigned int new_pol)
 {
+	bool need_update_limits = cpufreq_driver->flags & CPUFREQ_NEED_UPDATE_LIMITS;
 	struct cpufreq_policy_data new_data;
 	struct cpufreq_governor *old_gov;
+	unsigned int freq;
 	int ret;
 
 	memcpy(&new_data.cpuinfo, &policy->cpuinfo, sizeof(policy->cpuinfo));
@@ -2724,12 +2724,22 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	 * compiler optimizations around them because they may be accessed
 	 * concurrently by cpufreq_driver_resolve_freq() during the update.
 	 */
-	WRITE_ONCE(policy->max, __resolve_freq(policy, new_data.max,
-					       new_data.min, new_data.max,
-					       CPUFREQ_RELATION_H, NULL));
-	new_data.min = __resolve_freq(policy, new_data.min, new_data.min,
-				      new_data.max, CPUFREQ_RELATION_L, NULL);
-	WRITE_ONCE(policy->min, new_data.min > policy->max ? policy->max : new_data.min);
+	freq = __resolve_freq(policy, new_data.max, new_data.min, new_data.max,
+			      CPUFREQ_RELATION_H, NULL);
+	if (freq != policy->max) {
+		WRITE_ONCE(policy->max, freq);
+		if (need_update_limits)
+			policy->force_target = true;
+	}
+
+	freq = __resolve_freq(policy, new_data.min, new_data.min, new_data.max,
+			      CPUFREQ_RELATION_L, NULL);
+	freq = min(freq, policy->max);
+	if (freq != policy->min) {
+		WRITE_ONCE(policy->min, freq);
+		if (need_update_limits)
+			policy->force_target = true;
+	}
 
 	trace_cpu_frequency_limits(policy);
 
