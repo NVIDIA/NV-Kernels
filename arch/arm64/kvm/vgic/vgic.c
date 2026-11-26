@@ -624,6 +624,165 @@ int kvm_vgic_set_owner(struct kvm_vcpu *vcpu, unsigned int intid, void *owner)
 }
 
 /**
+ * vgic_retire_irq - Retire an interrupt from an AP list
+ *
+ * @kvm: The VM pointer
+ * @irq: The interrupt to retire
+ *
+ * Unlinks the interrupt from its current list, clears its associated
+ * vCPU, releases irq_lock, and drops its reference count.
+ */
+static void vgic_retire_irq(struct kvm *kvm, struct vgic_irq *irq)
+	__releases(&irq->irq_lock)
+{
+	lockdep_assert_held(&irq->irq_lock);
+
+	list_del(&irq->ap_list);
+	irq->vcpu = NULL;
+	raw_spin_unlock(&irq->irq_lock);
+	vgic_put_irq(kvm, irq);
+}
+
+/**
+ * vgic_splice_to_target - Splice migrated interrupts into target vCPU's AP list
+ *
+ * @target: The destination VCPU pointer
+ * @list:   List head containing interrupts to splice
+ *
+ * Atomically splices all interrupts from @list into the target vCPU's
+ * ap_list and kicks the target vCPU.
+ */
+static void vgic_splice_to_target(struct kvm_vcpu *target, struct list_head *list)
+{
+	struct vgic_cpu *new_cpu;
+
+	if (list_empty(list))
+		return;
+
+	new_cpu = &target->arch.vgic_cpu;
+
+	raw_spin_lock(&new_cpu->ap_list_lock);
+	list_splice_tail_init(list, &new_cpu->ap_list_head);
+	raw_spin_unlock(&new_cpu->ap_list_lock);
+
+	kvm_make_request(KVM_REQ_IRQ_PENDING, target);
+	kvm_vcpu_kick(target);
+}
+
+/**
+ * vgic_detach_migrated_irqs - Detach migrating interrupts from the vCPU's AP list
+ *
+ * @vcpu:       The source VCPU pointer
+ * @list:       Array of per-vCPU buckets or a single fallback list
+ * @is_buckets: True if @list is an array of per-vCPU buckets, false otherwise
+ *
+ * Detaches all non-local interrupts from @vcpu's ap_list. If @is_buckets is true,
+ * interrupts are partitioned directly into per-vCPU buckets indexed by target
+ * vcpu_idx. Otherwise, they are moved to @list.
+ */
+static void vgic_detach_migrated_irqs(struct kvm_vcpu *vcpu,
+				      struct list_head *list,
+				      bool is_buckets)
+{
+	struct vgic_cpu *vgic_cpu = &vcpu->arch.vgic_cpu;
+	struct vgic_irq *irq, *tmp;
+
+	raw_spin_lock(&vgic_cpu->ap_list_lock);
+
+	list_for_each_entry_safe(irq, tmp, &vgic_cpu->ap_list_head, ap_list) {
+		struct kvm_vcpu *target;
+
+		raw_spin_lock(&irq->irq_lock);
+		BUG_ON(vcpu != irq->vcpu);
+
+		target = vgic_target_oracle(irq);
+		if (!target) {
+			/*
+			 * We don't need to process this interrupt any
+			 * further, move it off the list.
+			 */
+			vgic_retire_irq(vcpu->kvm, irq);
+			continue;
+		}
+
+		if (target == vcpu) {
+			/* We're on the right CPU */
+			raw_spin_unlock(&irq->irq_lock);
+			continue;
+		}
+
+		/*
+		 * This interrupt has to be migrated. Detach it from this
+		 * vCPU's ap_list, but keep irq->vcpu set so concurrent
+		 * injectors don't attempt to manipulate irq->ap_list.
+		 */
+		irq->vcpu = target;
+		if (is_buckets)
+			list_move_tail(&irq->ap_list, &list[target->vcpu_idx]);
+		else
+			list_move_tail(&irq->ap_list, list);
+
+		raw_spin_unlock(&irq->irq_lock);
+	}
+
+	raw_spin_unlock(&vgic_cpu->ap_list_lock);
+}
+
+/**
+ * vgic_prune_inplace - Fallback in-place migration when bucket allocation fails
+ *
+ * @vcpu:     The source VCPU pointer
+ * @migrated: List of interrupts to migrate
+ *
+ * Processes migrated interrupts in-place without dynamic bucket allocations to
+ * guarantee forward progress under extreme memory pressure.
+ */
+static noinline void vgic_prune_inplace(struct kvm_vcpu *vcpu,
+					struct list_head *migrated)
+{
+	while (!list_empty(migrated)) {
+		struct kvm_vcpu *target = NULL;
+		struct vgic_irq *irq, *tmp;
+		LIST_HEAD(batch);
+
+		list_for_each_entry_safe(irq, tmp, migrated, ap_list) {
+			struct kvm_vcpu *cur_target;
+
+			raw_spin_lock(&irq->irq_lock);
+			cur_target = vgic_target_oracle(irq);
+			if (!cur_target) {
+				/*
+				 * The interrupt is no longer active, enabled,
+				 * or pending; retire it immediately.
+				 */
+				vgic_retire_irq(vcpu->kvm, irq);
+				continue;
+			}
+
+			/*
+			 * Pick the target vCPU from the first valid interrupt
+			 * encountered in this pass.
+			 */
+			if (!target)
+				target = cur_target;
+
+			/*
+			 * Batch all interrupts targeting the chosen vCPU so they
+			 * can be spliced together in a single lock hold.
+			 */
+			if (cur_target == target) {
+				irq->vcpu = target;
+				list_move_tail(&irq->ap_list, &batch);
+			}
+			raw_spin_unlock(&irq->irq_lock);
+		}
+
+		/* Splice the batched interrupts into target vCPU's ap_list */
+		vgic_splice_to_target(target, &batch);
+	}
+}
+
+/**
  * vgic_prune_ap_list - Remove non-relevant interrupts from the list
  *
  * @vcpu: The VCPU pointer
@@ -633,110 +792,65 @@ int kvm_vgic_set_owner(struct kvm_vcpu *vcpu, unsigned int intid, void *owner)
  */
 static void vgic_prune_ap_list(struct kvm_vcpu *vcpu)
 {
+	int nr_vcpus = atomic_read(&vcpu->kvm->online_vcpus);
 	struct vgic_cpu *vgic_cpu = &vcpu->arch.vgic_cpu;
-	struct vgic_irq *irq, *tmp;
+	struct list_head *vcpu_buckets;
+	int i;
 
 	DEBUG_SPINLOCK_BUG_ON(!irqs_disabled());
 
-retry:
-	raw_spin_lock(&vgic_cpu->ap_list_lock);
+	if (list_empty(&vgic_cpu->ap_list_head))
+		return;
 
-	list_for_each_entry_safe(irq, tmp, &vgic_cpu->ap_list_head, ap_list) {
-		struct kvm_vcpu *target_vcpu, *vcpuA, *vcpuB;
-		bool target_vcpu_needs_kick = false;
+	/*
+	 * Allocate per-vCPU buckets using __GFP_NOWARN from existing freelist
+	 * slabs without direct reclaim, waking kswapd, or dipping into
+	 * emergency pools. Suppress warnings since failure is non-fatal and
+	 * falls back to in-place processing.
+	 */
+	vcpu_buckets = kmalloc_array(nr_vcpus, sizeof(*vcpu_buckets),
+				     __GFP_NOWARN);
+	if (unlikely(!vcpu_buckets)) {
+		LIST_HEAD(migrated);
 
-		raw_spin_lock(&irq->irq_lock);
-
-		BUG_ON(vcpu != irq->vcpu);
-
-		target_vcpu = vgic_target_oracle(irq);
-
-		if (!target_vcpu) {
-			/*
-			 * We don't need to process this interrupt any
-			 * further, move it off the list.
-			 */
-			list_del(&irq->ap_list);
-			irq->vcpu = NULL;
-			raw_spin_unlock(&irq->irq_lock);
-
-			/*
-			 * This vgic_put_irq call matches the
-			 * vgic_get_irq_kref in vgic_queue_irq_unlock,
-			 * where we added the LPI to the ap_list. As
-			 * we remove the irq from the list, we drop
-			 * also drop the refcount.
-			 */
-			vgic_put_irq(vcpu->kvm, irq);
-			continue;
-		}
-
-		if (target_vcpu == vcpu) {
-			/* We're on the right CPU */
-			raw_spin_unlock(&irq->irq_lock);
-			continue;
-		}
-
-		/*
-		 * This interrupt looks like it has to be migrated,
-		 * make sure it is kept alive while locks are dropped.
-		 */
-		vgic_get_irq_kref(irq);
-
-		raw_spin_unlock(&irq->irq_lock);
-		raw_spin_unlock(&vgic_cpu->ap_list_lock);
-
-		/*
-		 * Ensure locking order by always locking the smallest
-		 * ID first.
-		 */
-		if (vcpu->vcpu_id < target_vcpu->vcpu_id) {
-			vcpuA = vcpu;
-			vcpuB = target_vcpu;
-		} else {
-			vcpuA = target_vcpu;
-			vcpuB = vcpu;
-		}
-
-		raw_spin_lock(&vcpuA->arch.vgic_cpu.ap_list_lock);
-		raw_spin_lock_nested(&vcpuB->arch.vgic_cpu.ap_list_lock,
-				      SINGLE_DEPTH_NESTING);
-		raw_spin_lock(&irq->irq_lock);
-
-		/*
-		 * If the interrupt is still ours and its affinity has
-		 * been preserved, move it around. Otherwise, it means
-		 * things have changed while the interrupt was unlocked
-		 * (it may even have been taken off the list with its
-		 * affinity left untouched), and we need to replay this.
-		 *
-		 * In all cases, we cannot trust the list not to have
-		 * changed, so we restart from the beginning.
-		 */
-		if (irq->vcpu == vcpu && target_vcpu == vgic_target_oracle(irq)) {
-			struct vgic_cpu *new_cpu = &target_vcpu->arch.vgic_cpu;
-
-			list_del(&irq->ap_list);
-			irq->vcpu = target_vcpu;
-			list_add_tail(&irq->ap_list, &new_cpu->ap_list_head);
-			target_vcpu_needs_kick = true;
-		}
-
-		raw_spin_unlock(&irq->irq_lock);
-		raw_spin_unlock(&vcpuB->arch.vgic_cpu.ap_list_lock);
-		raw_spin_unlock(&vcpuA->arch.vgic_cpu.ap_list_lock);
-
-		vgic_put_irq(vcpu->kvm, irq);
-
-		if (target_vcpu_needs_kick) {
-			kvm_make_request(KVM_REQ_IRQ_PENDING, target_vcpu);
-			kvm_vcpu_kick(target_vcpu);
-		}
-
-		goto retry;
+		vgic_detach_migrated_irqs(vcpu, &migrated, false);
+		vgic_prune_inplace(vcpu, &migrated);
+		return;
 	}
 
-	raw_spin_unlock(&vgic_cpu->ap_list_lock);
+	for (i = 0; i < nr_vcpus; i++)
+		INIT_LIST_HEAD(&vcpu_buckets[i]);
+
+	/* Detach non-local interrupts directly into per-vCPU buckets */
+	vgic_detach_migrated_irqs(vcpu, vcpu_buckets, true);
+
+	/* Verify remaining interrupts and splice each bucket into target vCPU */
+	for (i = 0; i < nr_vcpus; i++) {
+		struct vgic_irq *irq, *tmp;
+		struct kvm_vcpu *target;
+
+		if (list_empty(&vcpu_buckets[i]))
+			continue;
+
+		target = kvm_get_vcpu(vcpu->kvm, i);
+
+		/*
+		 * Re-check if the interrupt has completed, been disabled,
+		 * or removed while it was unlocked.
+		 */
+		list_for_each_entry_safe(irq, tmp, &vcpu_buckets[i], ap_list) {
+			raw_spin_lock(&irq->irq_lock);
+			if (!vgic_target_oracle(irq)) {
+				vgic_retire_irq(vcpu->kvm, irq);
+				continue;
+			}
+			raw_spin_unlock(&irq->irq_lock);
+		}
+
+		vgic_splice_to_target(target, &vcpu_buckets[i]);
+	}
+
+	kfree(vcpu_buckets);
 }
 
 static inline void vgic_fold_lr_state(struct kvm_vcpu *vcpu)
