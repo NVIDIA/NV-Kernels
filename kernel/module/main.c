@@ -1847,11 +1847,6 @@ static int elf_validity_cache_secstrings(struct load_info *info)
 
 	strhdr = &info->sechdrs[info->hdr->e_shstrndx];
 
-	if (strhdr->sh_type != SHT_STRTAB) {
-		pr_err("Invalid ELF section name table type: %u\n", strhdr->sh_type);
-		return -ENOEXEC;
-	}
-
 	/*
 	 * The section name table must be NUL-terminated, as required
 	 * by the spec. This makes strcmp and pr_* calls that access
@@ -2080,12 +2075,6 @@ static int elf_validity_cache_copy(struct load_info *info, int flags)
 		return err;
 
 	/* Sets internal strings. */
-
-	if (info->sechdrs[info->index.str].sh_type != SHT_STRTAB) {
-		pr_err("Invalid ELF symbol string table type: %u\n",
-		       info->sechdrs[info->index.str].sh_type);
-		return -ENOEXEC;
-	}
 
 	info->strtab = (char *)info->hdr + info->sechdrs[info->index.str].sh_offset;
 
