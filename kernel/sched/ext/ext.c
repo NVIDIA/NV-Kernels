@@ -3468,9 +3468,6 @@ bool scx_can_stop_tick(struct rq *rq)
 {
 	struct task_struct *p = rq->curr;
 
-	if (scx_rq_bypassing(rq))
-		return false;
-
 	if (p->sched_class != &ext_sched_class)
 		return true;
 
@@ -3482,6 +3479,9 @@ bool scx_can_stop_tick(struct rq *rq)
 	 */
 	if (!rq->scx.nr_running)
 		return true;
+
+	if (scx_rq_bypassing(rq))
+		return false;
 
 	/*
 	 * @rq can dispatch from different DSQs, so we can't tell whether it
