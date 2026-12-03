@@ -3278,7 +3278,6 @@ static void scx_exit_task(struct task_struct *p)
 		args.cancelled = true;
 		break;
 	case SCX_TASK_READY:
-		scx_reset_task_fields(task_rq(p), p);
 		break;
 	case SCX_TASK_ENABLED:
 		scx_disable_task(p);
@@ -3291,6 +3290,12 @@ static void scx_exit_task(struct task_struct *p)
 	if (SCX_HAS_OP(sch, exit_task))
 		SCX_CALL_OP_TASK(sch, SCX_KF_REST, exit_task, task_rq(p),
 				 p, &args);
+
+	/*
+	 * After ops.disable() and ops.exit_task() have seen the final values.
+	 * ops.exit_task() can still write them while @p is on @sch.
+	 */
+	scx_reset_task_fields(task_rq(p), p);
 	scx_set_task_state(p, SCX_TASK_NONE);
 }
 
