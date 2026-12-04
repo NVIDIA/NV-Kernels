@@ -807,6 +807,8 @@ void sparse_init(void);
 static inline void sparse_init(void) {}
 #endif /* CONFIG_SPARSEMEM */
 
+void __prep_compound_page(struct page *page, unsigned int order);
+
 #if defined CONFIG_COMPACTION || defined CONFIG_CMA
 
 /*
