@@ -9,6 +9,8 @@
 #include <linux/resctrl_types.h>
 #include <linux/types.h>
 
+#include <asm/mpam.h>
+
 struct mpam_msc;
 
 enum mpam_msc_iface {
@@ -92,6 +94,12 @@ static inline u32 resctrl_arch_round_bw(u32 val,
 static inline unsigned int resctrl_arch_round_mon_val(unsigned int val)
 {
 	return val;
+}
+
+static inline void resctrl_arch_copy_closid_rmid(struct task_struct *dst,
+						 struct task_struct *src)
+{
+	mpam_copy_task_partid_pmg(dst, src);
 }
 
 /**
