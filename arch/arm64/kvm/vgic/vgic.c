@@ -808,7 +808,8 @@ static void vgic_prune_ap_list(struct kvm_vcpu *vcpu)
 	 * emergency pools. Suppress warnings since failure is non-fatal and
 	 * falls back to in-place processing.
 	 */
-	vcpu_buckets = kmalloc_array(nr_vcpus, sizeof(*vcpu_buckets),
+	vcpu_buckets = IS_ENABLED(CONFIG_PREEMPT_RT) ? NULL :
+		       kmalloc_array(nr_vcpus, sizeof(*vcpu_buckets),
 				     __GFP_NOWARN);
 	if (unlikely(!vcpu_buckets)) {
 		LIST_HEAD(migrated);
