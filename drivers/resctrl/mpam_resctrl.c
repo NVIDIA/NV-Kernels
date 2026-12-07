@@ -2073,6 +2073,16 @@ int mpam_resctrl_online_cpu(unsigned int cpu)
 		}
 	}
 
+	/*
+	 * The per-CPU default PARTID/PMG outlives CPU offline and is what
+	 * mpam_thread_switch() installs for a default-group task. resctrl
+	 * puts an onlined CPU in the default group, so give the CPU the
+	 * default group's values too. Otherwise it keeps the policy of the
+	 * group it was in when it went offline.
+	 */
+	resctrl_arch_set_cpu_default_closid_rmid(cpu, RESCTRL_RESERVED_CLOSID,
+						 RESCTRL_RESERVED_RMID);
+
 	resctrl_online_cpu(cpu);
 
 	return 0;
