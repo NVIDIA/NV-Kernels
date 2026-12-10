@@ -857,8 +857,8 @@ int xhci_mtk_prepare_hw(struct xhci_hcd *xhci)
 	 * SCMI probe on a platform that has the transport stays fatal.
 	 */
 	if (!mtk_pwrap_dev_control_available((char *)priv->acpi_path.pointer)) {
-		dev_info(priv->dev, "no power wrap device control for %s\n",
-			 (char *)priv->acpi_path.pointer);
+		dev_dbg(priv->dev, "no power wrap device control for %s\n",
+			(char *)priv->acpi_path.pointer);
 		return -ENODEV;
 	}
 
