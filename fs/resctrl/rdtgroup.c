@@ -2941,12 +2941,14 @@ static int rdt_enable_ctx(struct rdt_fs_context *ctx)
 		ret = resctrl_arch_set_cdp_enabled(RDT_RESOURCE_L2, true);
 		if (ret)
 			goto out_done;
+		cqm_request_cdp_rebuild(true);
 	}
 
 	if (ctx->enable_cdpl3) {
 		ret = resctrl_arch_set_cdp_enabled(RDT_RESOURCE_L3, true);
 		if (ret)
 			goto out_cdpl2;
+		cqm_request_cdp_rebuild(true);
 	}
 
 	if (ctx->enable_mba_mbps) {
@@ -3163,6 +3165,8 @@ static int rdt_get_tree(struct fs_context *fc)
 	ret = rdt_enable_ctx(ctx);
 	if (ret)
 		goto out_root;
+
+	cqm_request_cdp_rebuild(ctx->enable_cdpl2 || ctx->enable_cdpl3);
 
 	ret = schemata_list_create();
 	if (ret)
