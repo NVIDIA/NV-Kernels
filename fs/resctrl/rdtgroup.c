@@ -3224,6 +3224,8 @@ static int rdt_get_tree(struct fs_context *fc)
 						   RESCTRL_PICK_ANY_CPU);
 	}
 
+	cqm_resume_limbo_handler();
+
 	goto out;
 
 out_psl:
@@ -3613,6 +3615,10 @@ static void rdt_kill_sb(struct super_block *sb)
 	resctrl_mounted = false;
 	kernfs_kill_sb(sb);
 	mutex_unlock(&rdtgroup_mutex);
+
+	/* The worker takes rdtgroup_mutex, so wait for it without it. */
+	cqm_drain_limbo_handler();
+
 	cpus_read_unlock();
 	mutex_unlock(&resctrl_mount_lock);
 
