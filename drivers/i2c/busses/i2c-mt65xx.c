@@ -1453,6 +1453,19 @@ static int mtk_i2c_pwrap_probe(struct platform_device *pdev,
 		return dev_err_probe(&pdev->dev, -EINVAL,
 				"failed to get ACPI device path\n");
 
+	/*
+	 * Without Power Wrap device control (e.g. the platform does not
+	 * register it), firmware leaves the controller powered on: run
+	 * without D-state control.
+	 */
+	if (!mtk_pwrap_dev_control_available(acpi_path.pointer)) {
+		dev_dbg(&pdev->dev, "no power wrap device control for %s\n",
+		(char *)acpi_path.pointer);
+		i2c->power_state = true;
+		ret = 0;
+		goto out_free;
+	}
+
 	i2c->pwrap_ctrl = mtk_pwrap_dev_probe(acpi_path.pointer);
 	if (!i2c->pwrap_ctrl) {
 		ret = dev_err_probe(&pdev->dev, -ENODEV,
