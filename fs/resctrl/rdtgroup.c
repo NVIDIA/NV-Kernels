@@ -34,6 +34,9 @@
 /* Mutex to protect rdtgroup access. */
 DEFINE_MUTEX(rdtgroup_mutex);
 
+/* Mutex to serialize mount and unmount. */
+static DEFINE_MUTEX(resctrl_mount_lock);
+
 static struct kernfs_root *rdt_root;
 
 struct rdtgroup rdtgroup_default;
@@ -49,7 +52,10 @@ LIST_HEAD(resctrl_schema_all);
  */
 static LIST_HEAD(mon_data_kn_priv_list);
 
-/* The filesystem can only be mounted once. */
+/*
+ * The filesystem can only be mounted once. Can only be updated
+ * while holding both resctrl_mount_lock and rdtgroup_mutex.
+ */
 bool resctrl_mounted;
 
 /* Kernel fs node for "info" directory under root */
@@ -3129,6 +3135,7 @@ static int rdt_get_tree(struct fs_context *fc)
 	if (ctx->enable_abi_playground)
 		enable_abi_playground();
 
+	mutex_lock(&resctrl_mount_lock);
 	cpus_read_lock();
 	mutex_lock(&rdtgroup_mutex);
 	/*
@@ -3243,6 +3250,7 @@ out:
 	rdt_last_cmd_clear();
 	mutex_unlock(&rdtgroup_mutex);
 	cpus_read_unlock();
+	mutex_unlock(&resctrl_mount_lock);
 
 	if (ret && ctx->enable_abi_playground)
 		disable_abi_playground();
@@ -3581,6 +3589,7 @@ static void rdt_kill_sb(struct super_block *sb)
 {
 	struct rdt_resource *r;
 
+	mutex_lock(&resctrl_mount_lock);
 	cpus_read_lock();
 	mutex_lock(&rdtgroup_mutex);
 
@@ -3605,6 +3614,7 @@ static void rdt_kill_sb(struct super_block *sb)
 	kernfs_kill_sb(sb);
 	mutex_unlock(&rdtgroup_mutex);
 	cpus_read_unlock();
+	mutex_unlock(&resctrl_mount_lock);
 
 	if (static_branch_unlikely(&resctrl_abi_playground))
 		disable_abi_playground();
