@@ -304,8 +304,8 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 			 * as the PNP0D15 compatible ID did before the MediaTek
 			 * glue matched the _HID.
 			 */
-			dev_info(&pdev->dev,
-				 "no power wrap device control, using generic xHCI\n");
+			dev_dbg(&pdev->dev,
+				"no power wrap device control, using generic xHCI\n");
 			xhci_mtk_free_resources(pdev, xhci);
 			priv->is_mtk_v2 = 0;
 			wakeup_irq = -1;
