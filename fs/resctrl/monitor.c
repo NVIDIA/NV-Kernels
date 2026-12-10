@@ -346,7 +346,8 @@ int alloc_rmid(u32 closid)
 	return entry->rmid;
 }
 
-static void add_rmid_to_limbo(struct rmid_entry *entry)
+/* Mark an RMID dirty in every domain, without arming the limbo handler. */
+static void limbo_add_entry(struct rmid_entry *entry)
 {
 	struct rdt_resource *r = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	struct rdt_l3_mon_domain *d;
@@ -361,13 +362,6 @@ static void add_rmid_to_limbo(struct rmid_entry *entry)
 
 	entry->busy = 0;
 	list_for_each_entry(d, &r->mon_domains, hdr.list) {
-		/*
-		 * For the first limbo RMID in the domain,
-		 * setup up the limbo worker.
-		 */
-		if (!has_busy_rmid(d))
-			cqm_setup_limbo_handler(d, CQM_LIMBOCHECK_INTERVAL,
-						RESCTRL_PICK_ANY_CPU);
 		set_bit(idx, d->rmid_busy_llc);
 		entry->busy++;
 	}
@@ -375,6 +369,29 @@ static void add_rmid_to_limbo(struct rmid_entry *entry)
 	rmid_limbo_count++;
 	if (__has_closid_num_dirty_rmid_array())
 		closid_num_dirty_rmid[entry->closid]++;
+}
+
+static void add_rmid_to_limbo(struct rmid_entry *entry)
+{
+	struct rdt_resource *r = resctrl_arch_get_resource(RDT_RESOURCE_L3);
+	struct rdt_l3_mon_domain *d;
+
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	/* Walking r->domains, ensure it can't race with cpuhp */
+	lockdep_assert_cpus_held();
+
+	/*
+	 * For the first limbo RMID in the domain, set up the limbo worker.
+	 * This has to happen before limbo_add_entry() sets the busy bits.
+	 */
+	list_for_each_entry_rcu(d, &r->mon_domains, hdr.list, lockdep_is_cpus_held()) {
+		if (!has_busy_rmid(d))
+			cqm_setup_limbo_handler(d, CQM_LIMBOCHECK_INTERVAL,
+						RESCTRL_PICK_ANY_CPU);
+	}
+
+	limbo_add_entry(entry);
 }
 
 void free_rmid(u32 closid, u32 rmid)
