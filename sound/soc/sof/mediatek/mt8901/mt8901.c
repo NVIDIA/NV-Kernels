@@ -63,6 +63,17 @@ static int sof_mt8901_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
+	/*
+	 * Without Power Wrap device control (e.g. the platform does not
+	 * register it), firmware leaves the DSP powered on: run without
+	 * D-state control. The runtime PM callbacks then do nothing.
+	 */
+	if (!mtk_pwrap_dev_control_available(acpi_path.pointer)) {
+		dev_dbg(dev, "no power wrap device control for %s\n",
+		(char *)acpi_path.pointer);
+		goto skip_pwrap;
+	}
+
 	priv->pwrap_ctrl = mtk_pwrap_dev_probe(acpi_path.pointer);
 	if (!priv->pwrap_ctrl) {
 		ret = dev_err_probe(dev, -ENODEV,
@@ -74,6 +85,7 @@ static int sof_mt8901_probe(struct platform_device *pdev)
 	dev_dbg(dev, "pwrap probe succeeded for %s\n",
 		(char *)acpi_path.pointer);
 
+skip_pwrap:
 	kfree(acpi_path.pointer);
 	platform_set_drvdata(pdev, priv);
 
