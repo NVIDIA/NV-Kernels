@@ -30,9 +30,11 @@ chmod +x 'debian/templates/image.preinst.in'
 chmod +x 'debian/templates/image.prerm.in'
 chmod +x 'drivers/gpu/drm/vkms/tests/gen_yuv_conversion.py'
 chmod +x 'tools/perf/tests/shell/schedstat_snapshots.sh'
+chmod +x 'tools/testing/selftests/ublk/test_generic_18.sh'
 # Remove any files deleted from the orig.
 rm -f 'drivers/ata/sata_inic162x.c'
 rm -f 'drivers/bluetooth/btusb.c'
 rm -f 'drivers/gpu/drm/panfrost/panfrost_drv.h'
+rm -f 'include/net/phy/realtek_phy.h'
 rm -f 'sound/soc/sdca/sdca_class.h'
 exit 0
