@@ -162,7 +162,8 @@ struct mtk_spi_compatible {
  * @tx_dma:		DMA start for SPI-MEM TX
  * @rx_dma:		DMA start for SPI-MEM RX
  * @pwrap_ctrl:	Power Wrap control data for ACPI-enumerated controllers
- * @power_state:	True only when Power Wrap has confirmed controller D0
+ * @power_state:	True only when Power Wrap has confirmed controller D0, or
+ *			when there is no Power Wrap control and firmware owns power
  * @pwrap_state_unknown:	A D-state request failed without confirmed recovery
  * @d3_retry_used:	Automatic D3 retry used for this idle period
  */
@@ -1300,6 +1301,18 @@ static int mtk_spi_init_clocks_acpi(struct device *dev, struct mtk_spi *mdata)
 	if (ACPI_FAILURE(status))
 		return dev_err_probe(dev, -EINVAL, "failed to get ACPI path\n");
 	path = buffer.pointer;
+
+	/*
+	 * Without Power Wrap device control (e.g. the platform does not
+	 * register it), firmware leaves the controller powered on: run
+	 * without D-state control.
+	 */
+	if (!mtk_pwrap_dev_control_available(path)) {
+		dev_dbg(dev, "no power wrap device control for %s\n", path);
+		mdata->power_state = true;
+		ret = 0;
+		goto out_free;
+	}
 
 	mdata->pwrap_ctrl = mtk_pwrap_dev_probe(path);
 	if (!mdata->pwrap_ctrl) {

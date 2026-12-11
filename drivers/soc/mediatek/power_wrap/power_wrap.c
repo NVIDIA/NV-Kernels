@@ -3,6 +3,7 @@
  * Copyright (c) 2026 MediaTek Inc.
  */
 #include <linux/acpi.h>
+#include <linux/dmi.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
@@ -43,6 +44,14 @@ enum acpi_crs_irq_res {
 };
 
 static struct pwrap_dev_ctrl dev_ctrl;
+
+/*
+ * Set when power_wrap_init() decides this platform uses Power Wrap, i.e. it
+ * is not DGX Spark. Missing device control is then a failure and
+ * mtk_pwrap_dev_control_available() warns; otherwise it is expected and the
+ * check stays quiet.
+ */
+static bool pwrap_platform_supported __ro_after_init;
 
 /*
  * DVFSRC enable flag in SPM SYSRAM.
@@ -392,17 +401,43 @@ EXPORT_SYMBOL_GPL(mtk_pwrap_com_active);
  * @acpi_path: firmware describes a config entry for it and, for SCMI
  * controlled devices, the SSPM transport is bound. Lets consumers tell
  * "no device control on this platform" apart from a rejected SCMI command
- * before calling mtk_pwrap_dev_probe().
+ * before calling mtk_pwrap_dev_probe(). Warns when control is missing on a
+ * platform that is expected to have it.
  */
 bool mtk_pwrap_dev_control_available(const char *acpi_path)
 {
-	struct pwrap_dev_config *cfg = pwrap_query_dev_config(acpi_path);
+	struct pwrap_dev_config *cfg;
+	const char *reason;
 
-	if (!cfg)
-		return false;
-	if (cfg->control_type == CTRL_BY_SCMI && !sspm_ci_available())
-		return false;
+	if (!pwrap_get_dev_ctrl()->configs) {
+		reason = "power_wrap not bound";
+		goto unavailable;
+	}
+
+	cfg = pwrap_query_dev_config(acpi_path);
+	if (!cfg) {
+		reason = "no device config entry";
+		goto unavailable;
+	}
+
+	if (cfg->control_type == CTRL_BY_SCMI && !sspm_ci_available()) {
+		reason = "SSPM mailbox not bound";
+		goto unavailable;
+	}
+
 	return true;
+
+unavailable:
+	/*
+	 * Callers fall back to running without D-state control. That is
+	 * expected only where the platform does not use Power Wrap; anywhere
+	 * else it means firmware or driver setup failed, so make it visible.
+	 */
+	if (pwrap_platform_supported)
+		pr_warn("power_wrap: no device control for %s (%s), running without D-state control\n",
+			acpi_path ?: "(null)", reason);
+
+	return false;
 }
 EXPORT_SYMBOL_GPL(mtk_pwrap_dev_control_available);
 
@@ -974,9 +1009,31 @@ static struct platform_driver mtk_pwrap_driver = {
 	.probe = mtk_pwrap_probe,
 };
 
+/*
+ * DGX Spark shares the SoC with RTX Spark but must not use this driver.
+ * Identify it from the SMBIOS system family ("DGX Spark"); DMI_MATCH() is a
+ * substring match, so variants of the family string are covered too.
+ */
+static const struct dmi_system_id pwrap_dgx_spark_dmi_table[] __initconst = {
+	{
+		.ident = "NVIDIA DGX Spark",
+		.matches = {
+			DMI_MATCH(DMI_PRODUCT_FAMILY, "DGX Spark"),
+		},
+	},
+	{ /* sentinel */ }
+};
+
 static int __init power_wrap_init(void)
 {
 	int ret = 0;
+
+	if (dmi_check_system(pwrap_dgx_spark_dmi_table)) {
+		pr_info("%s: not supported on DGX Spark\n", __func__);
+		return -ENODEV;
+	}
+
+	pwrap_platform_supported = true;
 
 	ret = platform_driver_register(&mtk_pwrap_driver);
 
