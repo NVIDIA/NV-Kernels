@@ -392,17 +392,40 @@ EXPORT_SYMBOL_GPL(mtk_pwrap_com_active);
  * @acpi_path: firmware describes a config entry for it and, for SCMI
  * controlled devices, the SSPM transport is bound. Lets consumers tell
  * "no device control on this platform" apart from a rejected SCMI command
- * before calling mtk_pwrap_dev_probe().
+ * before calling mtk_pwrap_dev_probe(). Warns when control is missing.
  */
 bool mtk_pwrap_dev_control_available(const char *acpi_path)
 {
-	struct pwrap_dev_config *cfg = pwrap_query_dev_config(acpi_path);
+	struct pwrap_dev_config *cfg;
+	const char *reason;
 
-	if (!cfg)
-		return false;
-	if (cfg->control_type == CTRL_BY_SCMI && !sspm_ci_available())
-		return false;
+	if (!pwrap_get_dev_ctrl()->configs) {
+		reason = "power_wrap not bound";
+		goto unavailable;
+	}
+
+	cfg = pwrap_query_dev_config(acpi_path);
+	if (!cfg) {
+		reason = "no device config entry";
+		goto unavailable;
+	}
+
+	if (cfg->control_type == CTRL_BY_SCMI && !sspm_ci_available()) {
+		reason = "SSPM mailbox not bound";
+		goto unavailable;
+	}
+
 	return true;
+
+unavailable:
+	/*
+	 * Callers fall back to running without D-state control, which means
+	 * firmware or driver setup failed, so make it visible.
+	 */
+	pr_warn("power_wrap: no device control for %s (%s), running without D-state control\n",
+		acpi_path ?: "(null)", reason);
+
+	return false;
 }
 EXPORT_SYMBOL_GPL(mtk_pwrap_dev_control_available);
 
