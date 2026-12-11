@@ -19,7 +19,6 @@
 #include <linux/spinlock.h>
 #include <linux/stddef.h>
 #include <linux/version.h>
-#include <linux/wait.h>
 
 #include "sspm_ci.h"
 
@@ -164,12 +163,11 @@ enum sspm_ack_state {
  * cancel firmware: retain its token and reserve the slot until its reply is
  * consumed. Only then may another caller overwrite the shared header.
  *
- * The slot wait queue observes state with READ_ONCE(); all transitions use
+ * The slot-free poll observes state with READ_ONCE(); all transitions use
  * WRITE_ONCE(). Do not reset this state merely on driver unbind/rebind: that
  * does not cancel an outstanding firmware transaction either.
  */
 static DECLARE_COMPLETION(_hw_ack_done);
-static DECLARE_WAIT_QUEUE_HEAD(_hw_slot_wait);
 static DEFINE_SPINLOCK(_hw_ack_lock);
 static u32 _hw_ack_token;
 static enum sspm_ack_state _hw_ack_state;
@@ -223,6 +221,47 @@ static u32 scmi_header_token(u32 message_header)
 	       SCMI_MESSAGE_HEADER_TOKEN_POS;
 }
 
+/*
+ * Return true once the SET slot is IDLE. While it is ABANDONED, also look for
+ * the late reply in the slot itself: firmware has released it (FREE set) with
+ * the abandoned token in the header. Consume it exactly as _mbox_handler_()
+ * would, so a reply whose interrupt was lost does not keep the channel
+ * reserved until reboot.
+ */
+static bool sspm_ci_slot_idle(struct device *dev)
+{
+	unsigned long flags;
+	bool reclaimed = false;
+	bool idle;
+	u32 token = 0;
+
+	if (READ_ONCE(_hw_ack_state) == SSPM_ACK_IDLE)
+		return true;
+
+	spin_lock_irqsave(&_hw_ack_lock, flags);
+	if (_hw_ack_state == SSPM_ACK_ABANDONED &&
+	    (readl(MBOX_BOX(SSPM_CI_SET_ID, SCMI_MSG_CHANNEL_STATUS_OFFSET)) &
+	     SCMI_CHANNEL_FREE)) {
+		token = scmi_header_token(readl(MBOX_BOX(SSPM_CI_SET_ID,
+							 SCMI_MSG_HEADER_OFFSET)));
+		if (token == _hw_ack_token) {
+			writel(SSPM_CI_MAGIC,
+			       (void __iomem *)MBOX_OUT_CLR(SSPM_CI_SET_ID));
+			writel(0, MBOX_BOX(SSPM_CI_SET_ID,
+					   SCMI_MSG_CHANNEL_STATUS_OFFSET));
+			WRITE_ONCE(_hw_ack_state, SSPM_ACK_IDLE);
+			reclaimed = true;
+		}
+	}
+	idle = _hw_ack_state == SSPM_ACK_IDLE;
+	spin_unlock_irqrestore(&_hw_ack_lock, flags);
+
+	if (reclaimed)
+		dev_warn(dev, "consumed late reply for abandoned token %u while waiting for the slot\n",
+			 token);
+	return idle;
+}
+
 /**
  * sspm_ci_set() - send one TINYSYS SET command to the SSPM and wait for its ack
  * @feature_id: firmware feature the command addresses
@@ -241,9 +280,10 @@ static u32 scmi_header_token(u32 message_header)
  *   state is unchanged and it may retry or keep its current state.
  * * -ETIMEDOUT - the command WAS written and the doorbell rung, but no ack
  *   arrived in time; the firmware may still complete it, so the outcome is
- *   unknown. The slot stays reserved until that late reply is consumed. No
- *   reply means no further submissions until transport recovery guarantees
- *   that the old command cannot reply.
+ *   unknown. The slot stays reserved until that late reply is consumed, by
+ *   the interrupt handler or by the slot-free poll below if that interrupt
+ *   was lost. No reply at all means no further submissions until transport
+ *   recovery guarantees that the old command cannot reply.
  */
 int sspm_ci_set(u32 feature_id,
 	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5)
@@ -253,6 +293,7 @@ int sspm_ci_set(u32 feature_id,
 	u8 token, message_id;
 	u32 message_header;
 	unsigned long flags;
+	bool idle;
 	struct device *dev;
 	int ret;
 	u32 val;
@@ -289,9 +330,10 @@ int sspm_ci_set(u32 feature_id,
 	dev = __dev;
 
 	/* Never overwrite a response whose interrupt has not been consumed. */
-	if (!wait_event_timeout(_hw_slot_wait,
-				READ_ONCE(_hw_ack_state) == SSPM_ACK_IDLE,
-				msecs_to_jiffies(SSPM_CI_ACK_TIMEOUT_MS))) {
+	ret = read_poll_timeout(sspm_ci_slot_idle, idle, idle,
+				SSPM_CI_MBOX_POLL_INTERVAL_US,
+				SSPM_CI_ACK_TIMEOUT_MS * USEC_PER_MSEC, false, dev);
+	if (ret) {
 		bool first = false;
 		u32 abandoned;
 		s64 age_ms;
@@ -447,7 +489,6 @@ static irqreturn_t _mbox_handler_(int irq, void *data)
 		/* An abandoned caller must not leave a completion for the next. */
 		if (state == SSPM_ACK_WAITING)
 			complete(&_hw_ack_done);
-		wake_up_all(&_hw_slot_wait);
 		spin_unlock(&_hw_ack_lock);
 		return IRQ_HANDLED;
 	}
