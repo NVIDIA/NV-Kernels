@@ -6,14 +6,20 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
-#include <linux/stddef.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
+#include <linux/stddef.h>
 #include <linux/version.h>
+#include <linux/wait.h>
 
 #include "sspm_ci.h"
 
@@ -49,8 +55,16 @@
 
 #define SSPM_CI_MAGIC		(0x01)
 
-/* 10000 iterations × mdelay(1) = 10 seconds max wait for SSPM firmware ack */
-#define SSPM_CI_MAX_POLL_COUNT	(10000)
+/*
+ * Firmware-side worst cases. These are sleeping waits (all callers are
+ * process context: driver probe/remove, system and runtime PM callbacks and
+ * sysfs), so the timeouts are wall-clock deadlines rather than iteration
+ * counts. The values are kept at the 10 s the previous mdelay() loops
+ * effectively used; lowering them is a separate, measurement-backed change.
+ */
+#define SSPM_CI_MBOX_FREE_TIMEOUT_US	(10 * USEC_PER_SEC)
+#define SSPM_CI_MBOX_POLL_INTERVAL_US	(1000)
+#define SSPM_CI_ACK_TIMEOUT_MS		(10 * MSEC_PER_SEC)
 
 #define IRQ_NAME_LEN		(32)
 
@@ -81,15 +95,45 @@ struct scmi_tinysys_common_set_state {
 	u32 p5;
 };
 
+/*
+ * Mailbox slot layout. This is the ARM SCMI shared-memory area
+ * (struct scmi_shared_mem in drivers/firmware/arm_scmi/shmem.c), field for
+ * field, so the byte offsets into a mailbox slot are:
+ *
+ *	0x00	reserved0
+ *	0x04	channel_status	- transport ownership/free word
+ *	0x08	reserved1 (u64)
+ *	0x10	flags		- 0x1 is SCMI_SHMEM_FLAG_INTR_ENABLED
+ *	0x14	length
+ *	0x18	message_header	- token in bits 18-27
+ *	0x1C	payload[0..6]	- payload[0] is the SCMI protocol status
+ *
+ * channel_status at +0x4 is the transport ownership word, not an SCMI protocol
+ * status. Its polarity matches the ARM definition exactly: SSPM firmware uses
+ * BIT(0) as CHANNEL_FREE and BIT(1) as CHANNEL_ERROR, rejects a request whose
+ * BIT(0) is set ("not ownership of channel"), and sets BIT(0) again when it
+ * replies. Writing 0 marks the channel busy for a request, as in
+ * mainline's iowrite32(0x0, &shmem->channel_status).
+ *
+ * A TINYSYS SET *does* return a status, in payload[0]: firmware replies with
+ * struct scmi_tinysys_common_set_p2a { int32_t status; }, SCMI_SUCCESS (0) on
+ * success or a negative SCMI error (e.g. SCMI_NOT_FOUND for a feature id that
+ * is unbound or out of range). This driver does not read it back yet, so
+ * sspm_ci_set() returning 0 means "firmware answered", not "firmware succeeded".
+ */
 struct scmi_msg_t {
 	u32 reserved0;
-	u32 status;
+	u32 channel_status;
 	u64 reserved1;
 	u32 flags;
 	u32 length;
 	u32 message_header;
 	u32 payload[7];
 };
+
+#define SCMI_MSG_CHANNEL_STATUS_OFFSET	offsetof(struct scmi_msg_t, channel_status)
+#define SCMI_MSG_HEADER_OFFSET		offsetof(struct scmi_msg_t, message_header)
+#define SCMI_CHANNEL_FREE		BIT(0)
 
 struct ap_data {
 	unsigned int irq_mbox[SSPM_MBOX_NUM];
@@ -107,50 +151,39 @@ static struct ap_data apmcu = {
 
 static struct device *__dev;
 static DEFINE_MUTEX(_hw_rsc);
+
+enum sspm_ack_state {
+	SSPM_ACK_IDLE,
+	SSPM_ACK_WAITING,
+	SSPM_ACK_ABANDONED,
+};
+
 /*
- * SET completion state, all under _hw_rsc except for the handler's reads
- * and its single store to _hw_ack.
+ * _hw_rsc serialises callers. _hw_ack_lock protects the outstanding token,
+ * state, slot publication and IRQ consumption. A caller timing out does not
+ * cancel firmware: retain its token and reserve the slot until its reply is
+ * consumed. Only then may another caller overwrite the shared header.
  *
- * _inflight_hdr is the SCMI header of the command currently waiting for
- * its ack (0 while nothing is in flight or after a timeout, which no reply
- * header can equal). The SET mailbox handler reads the reply header back
- * from the slot and completes the wait only when message id, protocol and
- * token match it, so a late ack from a timed-out transaction cannot be
- * consumed by the next command.
+ * The slot wait queue observes state with READ_ONCE(); all transitions use
+ * WRITE_ONCE(). Do not reset this state merely on driver unbind/rebind: that
+ * does not cancel an outstanding firmware transaction either.
  */
-static int _hw_ack;
-static u32 _inflight_hdr;
-/* Set once a reply echoed our token; until then a token-0 echo is accepted. */
-static bool _token_echo_seen;
-static unsigned int _stale_acks;
-/*
- * Set by a SET timeout: the next sspm_ci_set() first gives the late reply a
- * bounded window to arrive (and be dropped as stale) before it rewrites the
- * shared slot and publishes a new header. Without this, a firmware that does
- * not echo tokens could have that late reply complete the next command, and
- * a late interrupt could read the next command's header back from the slot.
- */
-static bool _drain_needed;
-#define SSPM_CI_DRAIN_MS	100
+static DECLARE_COMPLETION(_hw_ack_done);
+static DECLARE_WAIT_QUEUE_HEAD(_hw_slot_wait);
+static DEFINE_SPINLOCK(_hw_ack_lock);
+static u32 _hw_ack_token;
+static enum sspm_ack_state _hw_ack_state;
+static ktime_t _hw_abandon_time;	/* boottime when the slot became ABANDONED */
+static bool _hw_abandon_logged;		/* the -EBUSY error for it was printed */
 
 /*
  * Per-transaction sequence number placed in the SCMI message header token
  * field. Incremented under _hw_rsc for every sspm_ci_set() so consecutive
  * transactions carry distinct tokens (a hardcoded 0 made all messages
- * indistinguishable). Packed as a u8 into the header token field. Token 0
- * is never sent: a reply carrying token 0 is then unambiguously a firmware
- * that does not echo the sender's token, see sspm_ci_ack_matches().
+ * indistinguishable). Packed as a u8 into the header token field; wraps
+ * naturally.
  */
-static u8 _scmi_token = 1;
-
-static u8 sspm_ci_next_token(void)
-{
-	u8 token = _scmi_token++;
-
-	if (!_scmi_token)
-		_scmi_token = 1;
-	return token;
-}
+static u8 _scmi_token;
 
 static void sspm_ci_clear_globals(void *data)
 {
@@ -158,34 +191,6 @@ static void sspm_ci_clear_globals(void *data)
 	sspm_mbox_iomap = NULL;
 	__dev = NULL;
 	mutex_unlock(&_hw_rsc);
-	WRITE_ONCE(_inflight_hdr, 0);
-	_token_echo_seen = false;
-	_stale_acks = 0;
-	_drain_needed = false;
-	_scmi_token = 1;
-}
-
-/*
- * After a timed-out SET, wait a bounded time for its late reply so the
- * handler drops it as stale (nothing is in flight) before the slot is reused.
- * Called with _hw_rsc held. Returns early as soon as a stale ack was seen.
- */
-static void sspm_ci_drain_late_ack(void)
-{
-	unsigned int stale = READ_ONCE(_stale_acks);
-	unsigned int ms;
-
-	if (!_drain_needed)
-		return;
-	_drain_needed = false;
-
-	for (ms = 0; ms < SSPM_CI_DRAIN_MS; ms++) {
-		if (READ_ONCE(_stale_acks) != stale) {
-			dev_dbg(__dev, "late SET ack drained after %u ms\n", ms);
-			return;
-		}
-		mdelay(1);
-	}
 }
 
 static ssize_t sspm_alive_show(struct device *kobj,
@@ -212,6 +217,12 @@ static uint32_t pack_message_header(u8 message_id, u8 message_type, u8 protocol_
 			SCMI_MESSAGE_HEADER_TOKEN_MASK));
 }
 
+static u32 scmi_header_token(u32 message_header)
+{
+	return (message_header & SCMI_MESSAGE_HEADER_TOKEN_MASK) >>
+	       SCMI_MESSAGE_HEADER_TOKEN_POS;
+}
+
 /**
  * sspm_ci_set() - send one TINYSYS SET command to the SSPM and wait for its ack
  * @feature_id: firmware feature the command addresses
@@ -222,14 +233,17 @@ static uint32_t pack_message_header(u8 message_id, u8 message_type, u8 protocol_
  * @p5: fifth payload word
  *
  * Return:
- * * 0 - the firmware acknowledged the command.
+ * * 0 - the firmware acknowledged the command. This is a transport-level
+ *   reply; the SCMI status in payload[0] is not read back.
  * * -ENODEV - the mailbox is not mapped (no SSPM on this platform).
- * * -EBUSY - the mailbox never became free, the command was NOT written and
- *   nothing was sent; the caller's power state is unchanged and it may retry
- *   or keep its current state.
+ * * -EBUSY - nothing was sent: the mailbox never became free, or the slot is
+ *   still reserved by an earlier command that timed out. The caller's power
+ *   state is unchanged and it may retry or keep its current state.
  * * -ETIMEDOUT - the command WAS written and the doorbell rung, but no ack
  *   arrived in time; the firmware may still complete it, so the outcome is
- *   unknown. A late ack is drained before the next command.
+ *   unknown. The slot stays reserved until that late reply is consumed. No
+ *   reply means no further submissions until transport recovery guarantees
+ *   that the old command cannot reply.
  */
 int sspm_ci_set(u32 feature_id,
 	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5)
@@ -238,7 +252,10 @@ int sspm_ci_set(u32 feature_id,
 	u8 protocol_id, message_type;
 	u8 token, message_id;
 	u32 message_header;
-	u32 count = 0;
+	unsigned long flags;
+	struct device *dev;
+	int ret;
+	u32 val;
 
 	if (!sspm_mbox_iomap)
 		return -ENODEV;
@@ -254,7 +271,7 @@ int sspm_ci_set(u32 feature_id,
 	message_id = TINYSYS_COMMON_SET;
 	protocol_id = SCMI_PROTOCOL_TINYSYS;
 	message_type = SCMI_MESSAGE_TYPE_COMMAND;
-	scmi_tx.status = 0;
+	scmi_tx.channel_status = 0;
 	scmi_tx.flags = 0x1;
 
 	mutex_lock(&_hw_rsc);
@@ -265,73 +282,113 @@ int sspm_ci_set(u32 feature_id,
 	}
 
 	/*
+	 * Snapshot the device under the mutex: sspm_ci_clear_globals() NULLs
+	 * __dev under the same lock, and the error paths below log after
+	 * dropping it.
+	 */
+	dev = __dev;
+
+	/* Never overwrite a response whose interrupt has not been consumed. */
+	if (!wait_event_timeout(_hw_slot_wait,
+				READ_ONCE(_hw_ack_state) == SSPM_ACK_IDLE,
+				msecs_to_jiffies(SSPM_CI_ACK_TIMEOUT_MS))) {
+		bool first = false;
+		u32 abandoned;
+		s64 age_ms;
+
+		/*
+		 * Log the stuck slot once at error level, with enough to
+		 * diagnose it; every caller until recovery gets the same -EBUSY.
+		 */
+		spin_lock_irqsave(&_hw_ack_lock, flags);
+		if (_hw_ack_state == SSPM_ACK_ABANDONED && !_hw_abandon_logged) {
+			_hw_abandon_logged = true;
+			first = true;
+		}
+		abandoned = _hw_ack_token;
+		age_ms = ktime_ms_delta(ktime_get_boottime(), _hw_abandon_time);
+		spin_unlock_irqrestore(&_hw_ack_lock, flags);
+		if (first)
+			dev_err(dev, "scmi slot still reserved by abandoned token %u (abandoned %lld ms ago), nothing sent\n",
+				abandoned, age_ms);
+		else
+			dev_dbg(dev, "scmi slot still reserved, nothing sent\n");
+		mutex_unlock(&_hw_rsc);
+		return -EBUSY;
+	}
+
+	/*
 	 * Assign a fresh sequence token per transaction (under _hw_rsc so the
 	 * counter is not raced). Distinct tokens let firmware/response tracing
 	 * tell consecutive commands apart; the previous hardcoded 0 did not.
 	 */
-	token = sspm_ci_next_token();
+	token = _scmi_token++;
 	message_header = pack_message_header(message_id, message_type,
 					     protocol_id, token);
 	scmi_tx.message_header = message_header;
-	sspm_ci_drain_late_ack();
-	while (readl((void __iomem *)MBOX_IN_SET(SSPM_CI_SET_ID))) {
-		count++;
-		if (count > SSPM_CI_MAX_POLL_COUNT) {
-			mutex_unlock(&_hw_rsc);
-			/*
-			 * Nothing was written or sent: distinct from the ack
-			 * timeout below so callers can tell "not submitted"
-			 * (state unchanged, safe to retry) from "completion
-			 * unknown".
-			 */
-			dev_err(__dev, "scmi mailbox busy, command not submitted\n");
-			return -EBUSY;
-		}
-		mdelay(1);
+
+	/*
+	 * IDLE means the previous response was consumed. Also wait for the
+	 * request doorbell to clear before publishing the next command.
+	 */
+	ret = readl_poll_timeout(MBOX_IN_SET(SSPM_CI_SET_ID), val, !val,
+				 SSPM_CI_MBOX_POLL_INTERVAL_US,
+				 SSPM_CI_MBOX_FREE_TIMEOUT_US);
+	if (ret) {
+		mutex_unlock(&_hw_rsc);
+		dev_err(dev, "scmi mailbox not free, nothing sent\n");
+		return -EBUSY;
 	}
+
+	/*
+	 * Publish the entire request and arm it atomically against the handler.
+	 * Reinitialising under this lock also excludes any previous complete().
+	 * The only sleeping waits are outside this critical section.
+	 */
+	spin_lock_irqsave(&_hw_ack_lock, flags);
+	reinit_completion(&_hw_ack_done);
 	memcpy_toio(MBOX_BOX(SSPM_CI_SET_ID, 0x0), &scmi_tx, sizeof(scmi_tx));
-	/*
-	 * Clear any stale ack a previous timed-out transaction may have left
-	 * behind (e.g. a late IRQ that set _hw_ack after that call returned),
-	 * immediately before triggering this send so the ack wait below cannot
-	 * complete prematurely. Clearing here rather than before the (up-to-10s)
-	 * mailbox-free poll above narrows the window in which a late ack from a
-	 * timed-out transaction could be mistaken for this one to just the send
-	 * trigger; the handler then matches the echoed reply header against
-	 * _inflight_hdr, so a stale ack cannot complete this wait.
-	 */
-	WRITE_ONCE(_hw_ack, 0);
-	/*
-	 * Publish the header the handler must see echoed before ringing the
-	 * doorbell, so the completion is tied to this transaction only.
-	 */
-	WRITE_ONCE(_inflight_hdr, message_header);
+	_hw_ack_token = scmi_header_token(message_header);
+	WRITE_ONCE(_hw_ack_state, SSPM_ACK_WAITING);
 	writel(SSPM_CI_MAGIC, (void __iomem *)MBOX_IN_SET(SSPM_CI_SET_ID));
-	/* Wait sspm-side ack. */
-	count = 0;
-	while (READ_ONCE(_hw_ack) == 0) {
-		count++;
-		if (count > SSPM_CI_MAX_POLL_COUNT) {
-			/*
-			 * Nothing in flight any more: a reply that arrives late
-			 * for this header is dropped by the handler as stale
-			 * instead of completing the next command.
-			 */
-			WRITE_ONCE(_inflight_hdr, 0);
-			_drain_needed = true;
-			mutex_unlock(&_hw_rsc);
-			dev_err(__dev, "scmi ack timeout (hdr %#x), completion unknown\n",
-				message_header);
-			return -ETIMEDOUT;
+	spin_unlock_irqrestore(&_hw_ack_lock, flags);
+
+	/*
+	 * Wait for the sspm-side ack. The mbox IRQs are requested
+	 * IRQF_NO_SUSPEND, so the ack still arrives during the _noirq PM phase
+	 * (which suspends device IRQs, not CPU interrupts, and runs on the PM
+	 * work thread with preemption and timekeeping alive). Waiting on the
+	 * actual interrupt also removes the old loop's 1 ms granularity from
+	 * every fast transaction.
+	 */
+	if (!wait_for_completion_timeout(&_hw_ack_done,
+					 msecs_to_jiffies(SSPM_CI_ACK_TIMEOUT_MS))) {
+		/*
+		 * Keep ownership and the token after timeout. If the handler won
+		 * the race after the wait expired, it has already set IDLE and
+		 * completed this request; do not leave the channel abandoned.
+		 */
+		spin_lock_irqsave(&_hw_ack_lock, flags);
+		ret = 0;
+		if (_hw_ack_state == SSPM_ACK_WAITING) {
+			WRITE_ONCE(_hw_ack_state, SSPM_ACK_ABANDONED);
+			_hw_abandon_time = ktime_get_boottime();
+			_hw_abandon_logged = false;
+			ret = -ETIMEDOUT;
 		}
-		mdelay(1);
-	};
-	WRITE_ONCE(_hw_ack, 0);
-	WRITE_ONCE(_inflight_hdr, 0);
+		spin_unlock_irqrestore(&_hw_ack_lock, flags);
+		if (ret) {
+			dev_err(dev, "scmi ack timeout (token %u), slot reserved\n",
+				scmi_header_token(message_header));
+			mutex_unlock(&_hw_rsc);
+			return ret;
+		}
+	}
+
 	mutex_unlock(&_hw_rsc);
 
-	dev_dbg(__dev, "[%s] fid:%u p1:%u p2:%u p3:%u p4:%u p5:%u\n",
-			__func__, feature_id, p1, p2, p3, p4, p5);
+	dev_dbg(dev, "[%s] fid:%u p1:%u p2:%u p3:%u p4:%u p5:%u\n",
+		__func__, feature_id, p1, p2, p3, p4, p5);
 	return 0;
 }
 EXPORT_SYMBOL(sspm_ci_set);
@@ -349,84 +406,57 @@ bool sspm_ci_available(void)
 }
 EXPORT_SYMBOL_GPL(sspm_ci_available);
 
-#define SCMI_MESSAGE_HEADER_CORRELATE_MASK \
-	(SCMI_MESSAGE_HEADER_MESSAGE_ID_MASK | \
-	 SCMI_MESSAGE_HEADER_PROTOCOL_ID_MASK | \
-	 SCMI_MESSAGE_HEADER_TOKEN_MASK)
-
-/* Reply header lives at the same slot offset as the command header. */
-#define MBOX_MSG_HDR_OFS	(offsetof(struct scmi_msg_t, message_header))
-
-/*
- * Decide whether the reply header read back from the SET mailbox completes
- * the command in flight. Message id, protocol and token must all match.
- * Firmware that does not echo the token (legacy, always replies with token
- * 0) is tolerated until the first real token echo is seen; after that a
- * mismatch is a stale ack. Because the sender never uses token 0, only a
- * match on a nonzero token counts as evidence of echo: a token-0 reply can
- * never take the exact-match branch, so a no-echo firmware stays on the
- * compatibility path for every transaction instead of only the first.
- */
-static bool sspm_ci_ack_matches(u32 reply_hdr, u32 expect_hdr)
-{
-	u32 m = SCMI_MESSAGE_HEADER_CORRELATE_MASK;
-
-	if (!expect_hdr)
-		return false;
-	if ((reply_hdr & m) == (expect_hdr & m)) {
-		if (expect_hdr & SCMI_MESSAGE_HEADER_TOKEN_MASK)
-			_token_echo_seen = true;
-		return true;
-	}
-	if (!_token_echo_seen &&
-	    !(reply_hdr & SCMI_MESSAGE_HEADER_TOKEN_MASK) &&
-	    (reply_hdr & (m & ~SCMI_MESSAGE_HEADER_TOKEN_MASK)) ==
-	    (expect_hdr & (m & ~SCMI_MESSAGE_HEADER_TOKEN_MASK))) {
-		dev_info_once(__dev,
-			      "firmware does not echo the SCMI token; ack correlation limited to message id and protocol\n");
-		return true;
-	}
-	return false;
-}
-
 static irqreturn_t _mbox_handler_(int irq, void *data)
 {
 	unsigned int id = *((unsigned int *)data);
-	u32 reply_hdr = 0, expect_hdr = 0;
+	u32 status, token, expected;
+	enum sspm_ack_state state;
 
-	if (id == SSPM_CI_SET_ID) {
-		/* Read the echoed header before the slot is handed back. */
-		reply_hdr = readl((void __iomem *)MBOX_BOX(id, MBOX_MSG_HDR_OFS));
-		expect_hdr = READ_ONCE(_inflight_hdr);
+	/* GET notifications cannot release the SET slot or complete its wait. */
+	if (id != SSPM_CI_SET_ID) {
+		writel(SSPM_CI_MAGIC, (void __iomem *)MBOX_OUT_CLR(id));
+		writel(0, MBOX_BOX(id, SCMI_MSG_CHANNEL_STATUS_OFFSET));
+		return IRQ_HANDLED;
 	}
 
+	spin_lock(&_hw_ack_lock);
+	/*
+	 * Clear the interrupt before checking ownership. If a stale interrupt
+	 * races a new response, the subsequent status read either observes
+	 * that response or firmware raises another interrupt after this clear.
+	 * Clearing after a busy-status read could lose that new interrupt.
+	 *
+	 * The slot stays reserved until we consume the response below, so
+	 * acknowledging the interrupt cannot let a sender overwrite its header.
+	 */
 	writel(SSPM_CI_MAGIC, (void __iomem *)MBOX_OUT_CLR(id));
-	/*
-	 * The word at +0x4 is the mailbox ownership (mem_free) flag of the
-	 * vendor transport, not an SCMI return status: TINYSYS SET carries no
-	 * status word and the reference driver clears this flag the same way
-	 * to hand the slot back to the sender. Firmware results, where a
-	 * command has any, are returned in the reply payload of GET.
-	 */
-	writel(0x0, (void __iomem *)MBOX_BOX(id, 0x4));
-
-	/*
-	 * Only the SET mailbox completes an sspm_ci_set() ack wait. The GET
-	 * mailbox shares this handler but carries unsolicited firmware
-	 * notifications; acking on it would let a GET interrupt complete an
-	 * in-flight SET transaction early (before firmware consumed the SET
-	 * message), so the ack is gated to the SET id.
-	 */
-	if (id == SSPM_CI_SET_ID) {
-		if (sspm_ci_ack_matches(reply_hdr, expect_hdr)) {
-			WRITE_ONCE(_hw_ack, 1);
-		} else {
-			WRITE_ONCE(_stale_acks, _stale_acks + 1);
-			dev_dbg(__dev, "stale SET ack dropped: reply hdr %#x, in flight %#x (%u total)\n",
-				reply_hdr, expect_hdr, _stale_acks);
-		}
+	status = readl(MBOX_BOX(id, SCMI_MSG_CHANNEL_STATUS_OFFSET));
+	if (!(status & SCMI_CHANNEL_FREE)) {
+		spin_unlock(&_hw_ack_lock);
+		dev_warn_ratelimited(__dev, "ignoring SET irq while channel busy\n");
+		return IRQ_HANDLED;
 	}
 
+	/* A request carries the same token; accept only a released response. */
+	token = scmi_header_token(readl(MBOX_BOX(id, SCMI_MSG_HEADER_OFFSET)));
+	expected = _hw_ack_token;
+	state = _hw_ack_state;
+	if (state != SSPM_ACK_IDLE && token == expected) {
+		writel(0, MBOX_BOX(id, SCMI_MSG_CHANNEL_STATUS_OFFSET));
+		WRITE_ONCE(_hw_ack_state, SSPM_ACK_IDLE);
+		/* An abandoned caller must not leave a completion for the next. */
+		if (state == SSPM_ACK_WAITING)
+			complete(&_hw_ack_done);
+		wake_up_all(&_hw_slot_wait);
+		spin_unlock(&_hw_ack_lock);
+		return IRQ_HANDLED;
+	}
+	spin_unlock(&_hw_ack_lock);
+
+	/* An unrelated response cannot release the outstanding transaction. */
+	dev_warn_ratelimited(__dev,
+			     "dropping unmatched SET ack: token %u (expected %u)\n",
+			     token, expected);
 	return IRQ_HANDLED;
 }
 
