@@ -38,7 +38,8 @@ Builds and tests kernels with the following matrix:
 Includes boot tests via QEMU and runs kselftests for mm, dma, iommu, and locking subsystems.
 
 **Triggers:**
-- Manual dispatch (select branch to build)
+- Manual dispatch (enter a kernel branch, tag, or commit SHA to build, e.g.
+  `linux-nvidia-6.18` or `24.04_linux-nvidia-7.0-next`)
 - Automatically after successful rebase
 
 ## Branch Structure
