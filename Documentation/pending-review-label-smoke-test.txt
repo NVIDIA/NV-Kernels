@@ -1,4 +1,14 @@
 Temporary smoke-test change for BaseOS Reviewer's pending_review_comment label.
 
-This draft PR exists only to validate label reconciliation against GitHub.
+This PR exists only to validate label reconciliation against GitHub.
 It must not be merged. No kernel behavior changes.
+
+Expected label lifecycle:
+- An actionable human concern adds pending_review_comment, including a concern
+  raised by the PR author on their own change.
+- A substantive fix or explicit resolution clears that concern. The label is
+  removed when no actionable concerns remain.
+- Uncertainty, model errors, and incomplete evidence preserve the current label.
+- A new commit alone does not prove a concern is fixed; the discussion must
+  establish the resolution.
+- Acknowledgment labels such as has_2_acks remain deterministic.
