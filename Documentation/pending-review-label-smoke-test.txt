@@ -1,0 +1,4 @@
+Temporary smoke-test change for BaseOS Reviewer's pending_review_comment label.
+
+This draft PR exists only to validate label reconciliation against GitHub.
+It must not be merged. No kernel behavior changes.
