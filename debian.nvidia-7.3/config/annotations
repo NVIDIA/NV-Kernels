@@ -69,9 +69,14 @@ CONFIG_VFIO_CXL                                 note<'VFIO CXL Type-2 device pas
 
 # ---- Annotations without notes ----
 
+CONFIG_ARCH_CPUIDLE_HALTPOLL                    policy<{'arm64': 'n', 'arm64-nvidia-64k': 'y'}>
+CONFIG_ARCH_HAS_CPU_RELAX                       policy<{'amd64': '-'}>
+CONFIG_ARCH_HAS_OPTIMIZED_POLL                  policy<{'amd64': 'y', 'arm64': 'y'}>
 CONFIG_AS_VERSION                               policy<{'amd64': '24600', 'arm64': '24600'}>
 CONFIG_CC_VERSION_TEXT                          policy<{'amd64': '"x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0"', 'arm64': '"aarch64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0"'}>
+CONFIG_CPU_IDLE_GOV_HALTPOLL                    policy<{'arm64': 'n', 'arm64-nvidia-64k': 'y'}>
 CONFIG_GCC_VERSION                              policy<{'amd64': '150200', 'arm64': '150200'}>
+CONFIG_HALTPOLL_CPUIDLE                         policy<{'arm64-nvidia-64k': 'y'}>
 CONFIG_LD_VERSION                               policy<{'amd64': '24600', 'arm64': '24600'}>
 CONFIG_RUSTC_LLVM_MAJOR_VERSION                 policy<{'amd64': '21', 'arm64': '21'}>
 CONFIG_RUSTC_LLVM_VERSION                       policy<{'amd64': '210108', 'arm64': '210108'}>
