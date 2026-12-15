@@ -31,7 +31,6 @@
 #include <linux/pagemap.h>
 #include <linux/pci.h>
 #include <linux/dma-buf.h>
-#include <linux/dma-fence-unwrap.h>
 
 #include <drm/amdgpu_drm.h>
 #include <drm/drm_drv.h>
@@ -773,7 +772,7 @@ amdgpu_gem_va_update_vm(struct amdgpu_device *adev,
 			struct amdgpu_bo_va *bo_va,
 			uint32_t operation)
 {
-	struct dma_fence *fence, *merged;
+	struct dma_fence *fence;
 	int r = 0;
 
 	/* Always start from the VM's existing last update fence. */
@@ -846,23 +845,7 @@ error:
 	if (r && r != -ERESTARTSYS)
 		DRM_ERROR("Couldn't update BO_VA (%d)\n", r);
 
-	/*
-	 * The operation-specific fence above represents the page-table work
-	 * selected by this tree's VM timeline handling.  Also wait for the
-	 * VM-level PDE update and the separately tracked TLB invalidation.
-	 */
-	merged = dma_fence_unwrap_merge(fence, vm->last_update,
-					vm->last_tlb_inv);
-	if (!merged) {
-		/* As fallback in OOM situations */
-		dma_fence_wait(fence, false);
-		dma_fence_wait(vm->last_update, false);
-		dma_fence_wait(vm->last_tlb_inv, false);
-		merged = dma_fence_get_stub();
-	}
-
-	dma_fence_put(fence);
-	return merged;
+	return fence;
 }
 
 int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
