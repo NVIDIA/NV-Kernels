@@ -229,6 +229,9 @@ int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 	struct rdt_resource *l3 = &res->resctrl_res;
 	int cpu;
 
+	if (enable && !mpam_resctrl_controls[rid].resctrl_res.alloc_capable)
+		return -EINVAL;
+
 	if (!IS_ENABLED(CONFIG_EXPERT) && enable) {
 		/*
 		 * If the resctrl fs is mounted more than once, sequentially,
