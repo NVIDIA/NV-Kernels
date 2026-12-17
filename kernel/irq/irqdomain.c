@@ -1304,7 +1304,7 @@ int irq_domain_alloc_descs(int virq, unsigned int cnt, irq_hw_number_t hwirq,
 }
 
 /**
- * irq_domain_reset_irq_data - Clear hwirq, chip and chip_data in @irq_data
+ * irq_domain_reset_irq_data - Clear hardware-specific fields in @irq_data
  * @irq_data:	The pointer to irq_data
  */
 void irq_domain_reset_irq_data(struct irq_data *irq_data)
@@ -1312,6 +1312,7 @@ void irq_domain_reset_irq_data(struct irq_data *irq_data)
 	irq_data->hwirq = 0;
 	irq_data->chip = &no_irq_chip;
 	irq_data->chip_data = NULL;
+	irq_data->percpu_active = IRQ_PERCPU_ACTIVE_LOCKED;
 }
 EXPORT_SYMBOL_GPL(irq_domain_reset_irq_data);
 
@@ -1531,6 +1532,7 @@ int irq_domain_set_hwirq_and_chip(struct irq_domain *domain, unsigned int virq,
 	irq_data->hwirq = hwirq;
 	irq_data->chip = (struct irq_chip *)(chip ? chip : &no_irq_chip);
 	irq_data->chip_data = chip_data;
+	irq_data->percpu_active = IRQ_PERCPU_ACTIVE_LOCKED;
 
 	return 0;
 }
@@ -1799,6 +1801,7 @@ int irq_domain_push_irq(struct irq_domain *domain, int virq, void *arg)
 	irq_data->hwirq = 0;
 	irq_data->chip = NULL;
 	irq_data->chip_data = NULL;
+	irq_data->percpu_active = IRQ_PERCPU_ACTIVE_LOCKED;
 
 	/* May (probably does) set hwirq, chip, etc. */
 	rv = irq_domain_alloc_irqs_hierarchy(domain, virq, 1, arg);

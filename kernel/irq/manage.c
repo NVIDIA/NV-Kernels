@@ -2732,6 +2732,19 @@ int irq_get_irqchip_state(unsigned int irq, enum irqchip_irq_state which, bool *
 }
 EXPORT_SYMBOL_GPL(irq_get_irqchip_state);
 
+static int __irq_set_irqchip_state(struct irq_data *data, enum irqchip_irq_state which, bool val)
+{
+	for (; data; data = irqd_get_parent_data(data)) {
+		struct irq_chip *chip = irq_data_get_irq_chip(data);
+
+		if (WARN_ON_ONCE(!chip))
+			return -ENODEV;
+		if (chip->irq_set_irqchip_state)
+			return chip->irq_set_irqchip_state(data, which, val);
+	}
+	return -EINVAL;
+}
+
 /**
  * irq_set_irqchip_state - set the state of a forwarded interrupt.
  * @irq:	Interrupt line that is forwarded to a VM
@@ -2746,28 +2759,59 @@ EXPORT_SYMBOL_GPL(irq_get_irqchip_state);
  */
 int irq_set_irqchip_state(unsigned int irq, enum irqchip_irq_state which, bool val)
 {
-	scoped_irqdesc_get_and_buslock(irq, 0) {
-		struct irq_data *data = irq_desc_get_irq_data(scoped_irqdesc);
-		struct irq_chip *chip;
-
-		do {
-			chip = irq_data_get_irq_chip(data);
-
-			if (WARN_ON_ONCE(!chip))
-				return -ENODEV;
-
-			if (chip->irq_set_irqchip_state)
-				break;
-
-			data = irqd_get_parent_data(data);
-		} while (data);
-
-		if (data)
-			return chip->irq_set_irqchip_state(data, which, val);
-	}
+	scoped_irqdesc_get_and_buslock(irq, 0)
+		return __irq_set_irqchip_state(irq_desc_get_irq_data(scoped_irqdesc), which, val);
 	return -EINVAL;
 }
 EXPORT_SYMBOL_GPL(irq_set_irqchip_state);
+
+static bool irq_can_set_percpu_active(struct irq_data *data)
+{
+	/* The first state callback can delegate, so check every layer. */
+	for (; data; data = irqd_get_parent_data(data)) {
+		struct irq_chip *chip = irq_data_get_irq_chip(data);
+		enum irq_percpu_active mode;
+
+		if (!chip || chip->irq_bus_lock || chip->irq_bus_sync_unlock)
+			return false;
+
+		mode = chip->irq_set_irqchip_state ? IRQ_PERCPU_ACTIVE_SET : IRQ_PERCPU_ACTIVE_MASK;
+		if (data->percpu_active != mode)
+			return false;
+		if (mode == IRQ_PERCPU_ACTIVE_MASK && (!chip->irq_mask || !chip->irq_unmask))
+			return false;
+	}
+	return true;
+}
+
+/**
+ * irq_set_percpu_irqchip_state - set the state of a per-CPU devid interrupt
+ * @irq:	Linux IRQ number
+ * @which:	Interrupt state to update
+ * @val:	New value of @which
+ *
+ * The caller must keep the IRQ requested and its chip hierarchy stable for
+ * the duration of this call. Call with migration disabled to target the
+ * current CPU's registers.
+ *
+ * ACTIVE updates run with only local interrupts disabled when all layers of
+ * the IRQ hierarchy opt in. Otherwise use the regular descriptor and bus
+ * locking path.
+ */
+int irq_set_percpu_irqchip_state(unsigned int irq, enum irqchip_irq_state which, bool val)
+{
+	struct irq_desc *desc = irq_to_desc(irq);
+
+	if (!desc || !irq_settings_is_per_cpu_devid(desc))
+		return -EINVAL;
+
+	if (which == IRQCHIP_STATE_ACTIVE && irq_can_set_percpu_active(&desc->irq_data)) {
+		guard(irqsave)();
+		return __irq_set_irqchip_state(&desc->irq_data, which, val);
+	}
+
+	return irq_set_irqchip_state(irq, which, val);
+}
 
 /**
  * irq_has_action - Check whether an interrupt is requested
