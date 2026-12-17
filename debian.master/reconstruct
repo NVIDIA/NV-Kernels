@@ -35,6 +35,7 @@ chmod +x 'tools/perf/tests/shell/test_dwarf_unwind_multithreaded.sh'
 chmod +x 'tools/testing/selftests/drivers/net/so_txtime.py'
 chmod +x 'tools/testing/selftests/rseq/run_legacy_check.sh'
 chmod +x 'tools/testing/selftests/rseq/run_timeslice_test.sh'
+chmod +x 'tools/testing/selftests/ublk/test_generic_18.sh'
 # Remove any files deleted from the orig.
 rm -f 'Documentation/ABI/obsolete/sysfs-selinux-user'
 rm -f 'arch/parisc/lib/checksum.c'
