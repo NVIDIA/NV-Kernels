@@ -620,6 +620,7 @@ static int gicv5_irq_ppi_domain_alloc(struct irq_domain *domain, unsigned int vi
 {
 	unsigned int type = IRQ_TYPE_NONE;
 	struct irq_fwspec *fwspec = arg;
+	struct irq_data *data;
 	irq_hw_number_t hwirq;
 	int ret;
 
@@ -636,6 +637,9 @@ static int gicv5_irq_ppi_domain_alloc(struct irq_domain *domain, unsigned int vi
 	irq_set_percpu_devid(virq);
 	irq_domain_set_info(domain, virq, hwirq, &gicv5_ppi_irq_chip, NULL,
 			    handle_percpu_devid_irq, NULL, NULL);
+	data = irq_domain_get_irq_data(domain, virq);
+	/* PPI active state is set and cleared through CPU-local registers. */
+	data->percpu_active = IRQ_PERCPU_ACTIVE_SET;
 
 	return 0;
 }

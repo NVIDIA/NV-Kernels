@@ -1053,7 +1053,7 @@ static int gic_irq_domain_map(struct irq_domain *d, unsigned int irq,
 				irq_hw_number_t hw)
 {
 	struct gic_chip_data *gic = d->host_data;
-	struct irq_data *irqd = irq_desc_get_irq_data(irq_to_desc(irq));
+	struct irq_data *irqd = irq_domain_get_irq_data(d, irq);
 	const struct irq_chip *chip;
 
 	chip = (static_branch_likely(&supports_deactivate_key) &&
@@ -1064,6 +1064,9 @@ static int gic_irq_domain_map(struct irq_domain *d, unsigned int irq,
 		irq_set_percpu_devid(irq);
 		irq_domain_set_info(d, irq, hw, chip, d->host_data,
 				    handle_percpu_devid_irq, NULL, NULL);
+		/* The distributor banks the PPI active state per CPU. */
+		if (hw >= 16)
+			irqd->percpu_active = IRQ_PERCPU_ACTIVE_SET;
 		break;
 	default:
 		irq_domain_set_info(d, irq, hw, chip, d->host_data,
