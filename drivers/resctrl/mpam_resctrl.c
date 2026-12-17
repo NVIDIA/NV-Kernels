@@ -229,6 +229,9 @@ int resctrl_arch_set_cdp_enabled(enum resctrl_res_level rid, bool enable)
 	struct rdt_resource *l3 = &res->resctrl_res;
 	int cpu;
 
+	if (enable && !mpam_resctrl_controls[rid].resctrl_res.alloc_capable)
+		return -EINVAL;
+
 	if (!IS_ENABLED(CONFIG_EXPERT) && enable) {
 		/*
 		 * If the resctrl fs is mounted more than once, sequentially,
@@ -366,6 +369,8 @@ void resctrl_arch_sync_cpu_closid_rmid(void *info)
 
 void resctrl_arch_set_closid_rmid(struct task_struct *tsk, u32 closid, u32 rmid)
 {
+	lockdep_assert_held(&tasklist_lock);
+
 	WARN_ON_ONCE(closid > U16_MAX);
 	WARN_ON_ONCE(rmid > U8_MAX);
 
@@ -609,7 +614,7 @@ static int read_mon_cdp_safe(struct mpam_resctrl_mon *mon, struct mpam_component
 		if (err)
 			return err;
 
-		*val += code_val + data_val;
+		*val = code_val + data_val;
 		return 0;
 	}
 
@@ -1679,44 +1684,21 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 	}
 }
 
-int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_ctrl_domain *d,
-			    u32 closid, enum resctrl_conf_type t, u32 cfg_val)
+/*
+ * Apply one resctrl control value to a single PARTID of @dom.
+ *
+ * The PARTID's own current config is the starting point, so only the feature
+ * owned by @r changes. This avoids clearing other resources when the same
+ * component is exposed multiple times through resctrl, and, when CDP is
+ * enabled, avoids copying one PARTID's other controls (e.g. the DATA CPBM)
+ * onto its CODE/DATA sibling.
+ */
+static int mpam_resctrl_apply_one(struct rdt_resource *r,
+				  struct mpam_resctrl_dom *dom,
+				  struct mpam_props *cprops, u32 partid,
+				  u32 cfg_val)
 {
-	int err;
-	u32 partid;
-	struct mpam_config cfg;
-	struct mpam_props *cprops;
-	struct mpam_resctrl_res *res;
-	struct mpam_resctrl_dom *dom;
-
-	lockdep_assert_cpus_held();
-	lockdep_assert_irqs_enabled();
-
-	if (!mpam_is_enabled())
-		return -EINVAL;
-
-	/*
-	 * No need to check the CPU as mpam_apply_config() doesn't care, and
-	 * resctrl_arch_update_domains() relies on this.
-	 */
-	res = container_of(r, struct mpam_resctrl_res, resctrl_res);
-	dom = container_of(d, struct mpam_resctrl_dom, resctrl_ctrl_dom);
-	cprops = &res->class->props;
-
-	if (mpam_resctrl_hide_cdp(r->rid))
-		t = CDP_DATA;
-
-	partid = resctrl_get_config_index(closid, t);
-	if (!r->alloc_capable || partid >= resctrl_arch_get_num_closid(r)) {
-		pr_debug("Not alloc capable or computed PARTID out of range\n");
-		return -EINVAL;
-	}
-
-	/*
-	 * Copy the current config to avoid clearing other resources when the
-	 * same component is exposed multiple times through resctrl.
-	 */
-	cfg = dom->ctrl_comp->cfg[partid];
+	struct mpam_config cfg = dom->ctrl_comp->cfg[partid];
 
 	switch (r->rid) {
 	case RDT_RESOURCE_L2:
@@ -1749,21 +1731,56 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 		return -EINVAL;
 	}
 
+	return mpam_apply_config(dom->ctrl_comp, partid, &cfg);
+}
+
+int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_ctrl_domain *d,
+			    u32 closid, enum resctrl_conf_type t, u32 cfg_val)
+{
+	int err;
+	u32 partid;
+	struct mpam_props *cprops;
+	struct mpam_resctrl_res *res;
+	struct mpam_resctrl_dom *dom;
+
+	lockdep_assert_cpus_held();
+	lockdep_assert_irqs_enabled();
+
+	if (!mpam_is_enabled())
+		return -EINVAL;
+
+	/*
+	 * No need to check the CPU as mpam_apply_config() doesn't care, and
+	 * resctrl_arch_update_domains() relies on this.
+	 */
+	res = container_of(r, struct mpam_resctrl_res, resctrl_res);
+	dom = container_of(d, struct mpam_resctrl_dom, resctrl_ctrl_dom);
+	cprops = &res->class->props;
+
+	if (mpam_resctrl_hide_cdp(r->rid))
+		t = CDP_DATA;
+
+	partid = resctrl_get_config_index(closid, t);
+	if (!r->alloc_capable || partid >= resctrl_arch_get_num_closid(r)) {
+		pr_debug("Not alloc capable or computed PARTID out of range\n");
+		return -EINVAL;
+	}
+
 	/*
 	 * When CDP is enabled, but the resource doesn't support it, we need to
-	 * apply the same configuration to the other partid.
+	 * apply the same value to the other partid. Each partid keeps its own
+	 * other controls, e.g. a CODE CPBM that differs from the DATA one.
 	 */
 	if (mpam_resctrl_hide_cdp(r->rid)) {
 		partid = resctrl_get_config_index(closid, CDP_CODE);
-		err = mpam_apply_config(dom->ctrl_comp, partid, &cfg);
+		err = mpam_resctrl_apply_one(r, dom, cprops, partid, cfg_val);
 		if (err)
 			return err;
 
 		partid = resctrl_get_config_index(closid, CDP_DATA);
-		return mpam_apply_config(dom->ctrl_comp, partid, &cfg);
 	}
 
-	return mpam_apply_config(dom->ctrl_comp, partid, &cfg);
+	return mpam_resctrl_apply_one(r, dom, cprops, partid, cfg_val);
 }
 
 int resctrl_arch_update_domains(struct rdt_resource *r, u32 closid)
@@ -2061,6 +2078,16 @@ int mpam_resctrl_online_cpu(unsigned int cpu)
 		}
 	}
 
+	/*
+	 * The per-CPU default PARTID/PMG outlives CPU offline and is what
+	 * mpam_thread_switch() installs for a default-group task. resctrl
+	 * puts an onlined CPU in the default group, so give the CPU the
+	 * default group's values too. Otherwise it keeps the policy of the
+	 * group it was in when it went offline.
+	 */
+	resctrl_arch_set_cpu_default_closid_rmid(cpu, RESCTRL_RESERVED_CLOSID,
+						 RESCTRL_RESERVED_RMID);
+
 	resctrl_online_cpu(cpu);
 
 	return 0;
@@ -2210,10 +2237,6 @@ static void mpam_resctrl_teardown_mon(struct mpam_resctrl_mon *mon, struct mpam_
 	mon->mbwu_idx_to_mon = NULL;
 }
 
-/*
- * The driver is detaching an MSC from this class, if resctrl was using it,
- * pull on resctrl_exit().
- */
 void mpam_resctrl_teardown_class(struct mpam_class *class)
 {
 	struct mpam_resctrl_res *res;
@@ -2224,17 +2247,14 @@ void mpam_resctrl_teardown_class(struct mpam_class *class)
 	might_sleep();
 
 	for_each_mpam_resctrl_control(res, rid) {
-		if (res->class == class) {
+		if (res->class == class)
 			res->class = NULL;
-			break;
-		}
 	}
 	for_each_mpam_resctrl_mon(mon, eventid) {
 		if (mon->class == class) {
 			mon->class = NULL;
 
 			mpam_resctrl_teardown_mon(mon, class);
-			break;
 		}
 	}
 }

@@ -1092,6 +1092,15 @@ void arm_smmu_get_ste_used(const __le64 *ent, __le64 *used_bits)
 
 	if (cfg == STRTAB_STE_0_CFG_BYPASS)
 		used_bits[1] |= cpu_to_le64(STRTAB_STE_1_SHCFG);
+
+	/*
+	 * PARTID/PMG label every transaction from a valid STE when MPAM is
+	 * implemented. The builders program them from the master, so they must
+	 * be used bits: otherwise arm_smmu_write_entry() treats them as
+	 * ignored and a rebuild can clear a live setting.
+	 */
+	used_bits[4] |= cpu_to_le64(STRTAB_STE_4_PARTID);
+	used_bits[5] |= cpu_to_le64(STRTAB_STE_5_PMG);
 }
 EXPORT_SYMBOL_IF_KUNIT(arm_smmu_get_ste_used);
 
@@ -1633,6 +1642,32 @@ static const struct arm_smmu_entry_writer_ops arm_smmu_ste_writer_ops = {
 	.get_update_safe = arm_smmu_get_ste_update_safe,
 };
 
+/*
+ * In a kdump kernel, an adopted valid STE may carry non-zero PARTID/PMG from
+ * the crashed kernel. Update qwords 4 and 5 in separate single-qword writes so
+ * the subsequent STE transition can remain hitless when only one other qword
+ * (e.g. S1ContextPtr) changes.
+ */
+static void arm_smmu_kdump_sync_ste_mpam(struct arm_smmu_ste_writer *ste_writer,
+					 struct arm_smmu_ste *ste,
+					 const struct arm_smmu_ste *target)
+{
+	struct arm_smmu_ste tmp;
+
+	if (!is_kdump_kernel() || !(ste->data[0] & cpu_to_le64(STRTAB_STE_0_V)))
+		return;
+
+	tmp = *ste;
+	if (tmp.data[4] != target->data[4]) {
+		tmp.data[4] = target->data[4];
+		arm_smmu_write_entry(&ste_writer->writer, ste->data, tmp.data);
+	}
+	if (tmp.data[5] != target->data[5]) {
+		tmp.data[5] = target->data[5];
+		arm_smmu_write_entry(&ste_writer->writer, ste->data, tmp.data);
+	}
+}
+
 static void arm_smmu_write_ste(struct arm_smmu_master *master, u32 sid,
 			       struct arm_smmu_ste *ste,
 			       const struct arm_smmu_ste *target)
@@ -1646,6 +1681,7 @@ static void arm_smmu_write_ste(struct arm_smmu_master *master, u32 sid,
 		.sid = sid,
 	};
 
+	arm_smmu_kdump_sync_ste_mpam(&ste_writer, ste, target);
 	arm_smmu_write_entry(&ste_writer.writer, ste->data, target->data);
 
 	/* It's likely that we'll want to use the new STE soon */
@@ -1683,6 +1719,23 @@ void arm_smmu_make_bypass_ste(struct arm_smmu_device *smmu,
 							 STRTAB_STE_1_SHCFG_INCOMING));
 }
 EXPORT_SYMBOL_IF_KUNIT(arm_smmu_make_bypass_ste);
+
+/*
+ * Copy the master's MPAM labels into STE words 4 and 5. Callers memset the
+ * STE first, so omitting this drops a PARTID/PMG that arm_smmu_group_set_mpam()
+ * already programmed.
+ */
+static void arm_smmu_make_ste_mpam(struct arm_smmu_ste *target,
+				   struct arm_smmu_master *master)
+{
+	if (!(master->smmu->features & ARM_SMMU_FEAT_MPAM))
+		return;
+
+	target->data[4] = cpu_to_le64(FIELD_PREP(STRTAB_STE_4_PARTID,
+						 master->partid));
+	target->data[5] = cpu_to_le64(FIELD_PREP(STRTAB_STE_5_PMG,
+						 master->pmg));
+}
 
 VISIBLE_IF_KUNIT
 void arm_smmu_make_cdtable_ste(struct arm_smmu_ste *target,
@@ -1739,6 +1792,8 @@ void arm_smmu_make_cdtable_ste(struct arm_smmu_ste *target,
 		target->data[2] =
 			cpu_to_le64(FIELD_PREP(STRTAB_STE_2_S2VMID, 0));
 	}
+
+	arm_smmu_make_ste_mpam(target, master);
 }
 EXPORT_SYMBOL_IF_KUNIT(arm_smmu_make_cdtable_ste);
 
@@ -1790,6 +1845,8 @@ void arm_smmu_make_s2_domain_ste(struct arm_smmu_ste *target,
 
 	target->data[3] = cpu_to_le64(pgtbl_cfg->arm_lpae_s2_cfg.vttbr &
 				      STRTAB_STE_3_S2TTB_MASK);
+
+	arm_smmu_make_ste_mpam(target, master);
 }
 EXPORT_SYMBOL_IF_KUNIT(arm_smmu_make_s2_domain_ste);
 
@@ -3412,6 +3469,7 @@ static int arm_smmu_attach_dev_identity(struct iommu_domain *domain,
 
 	arm_smmu_master_clear_vmaster(master);
 	arm_smmu_make_bypass_ste(master->smmu, &ste);
+	arm_smmu_make_ste_mpam(&ste, master);
 	arm_smmu_attach_dev_ste(domain, old_domain, dev, &ste,
 				STRTAB_STE_1_S1DSS_BYPASS);
 	return 0;

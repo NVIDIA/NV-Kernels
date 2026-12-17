@@ -1163,9 +1163,9 @@ static int mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 						mpam_set_feature(mpam_feat_msmon_mbwu_63counter, props);
 					else
 						mpam_set_feature(mpam_feat_msmon_mbwu_44counter, props);
-				} else {
-					mpam_set_feature(mpam_feat_msmon_mbwu_31counter, props);
 				}
+
+				mpam_set_feature(mpam_feat_msmon_mbwu_31counter, props);
 			}
 		}
 	}
@@ -2041,29 +2041,31 @@ static int mpam_restore_mbwu_state(void *_ris)
 	struct mpam_class *class = ris->vmsc->comp->class;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
-		mbwu_state = &ris->mbwu_state[i];
+		struct mon_read mbwu_arg;
 
-		if (ris->mbwu_state[i].enabled) {
-			struct mon_read mbwu_arg = {
+		{
+			ACQUIRE(mon_sel_lock, guard)(msc);
+
+			if (ACQUIRE_ERR(mon_sel_lock, &guard))
+				return -EIO;
+
+			mbwu_state = &ris->mbwu_state[i];
+			if (!mbwu_state->enabled)
+				continue;
+
+			val = 0;
+			mbwu_arg = (struct mon_read) {
 				.ris = ris,
-				.ctx = &ris->mbwu_state[i].cfg,
+				.ctx = &mbwu_state->cfg,
 				.type = mpam_msmon_choose_counter(class),
 				.val = &val,
 			};
-
-			{
-				ACQUIRE(mon_sel_lock, guard)(msc);
-
-				if (ACQUIRE_ERR(mon_sel_lock, &guard))
-					return -EIO;
-
-				mbwu_state->reset_on_next_read = true;
-			}
-
-			__ris_msmon_read(&mbwu_arg);
-			if (mbwu_arg.err && mbwu_arg.err != -EBUSY)
-				return mbwu_arg.err;
+			mbwu_state->reset_on_next_read = true;
 		}
+
+		__ris_msmon_read(&mbwu_arg);
+		if (mbwu_arg.err && mbwu_arg.err != -EBUSY)
+			return mbwu_arg.err;
 	}
 
 	return 0;
@@ -2083,14 +2085,14 @@ static int mpam_save_mbwu_state(void *arg)
 	struct mpam_class *class = ris->vmsc->comp->class;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
-		mbwu_state = &ris->mbwu_state[i];
-		cfg = &mbwu_state->cfg;
-
 		{
 			ACQUIRE(mon_sel_lock, guard)(msc);
 
 			if (ACQUIRE_ERR(mon_sel_lock, &guard))
 				return -EIO;
+
+			mbwu_state = &ris->mbwu_state[i];
+			cfg = &mbwu_state->cfg;
 
 			mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, i) |
 				  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
@@ -2144,7 +2146,7 @@ static int mpam_save_mbwu_state(void *arg)
  */
 static int mpam_reset_ris(void *arg)
 {
-	u16 partid, partid_max;
+	u16 partid_max;
 	struct mpam_config reset_cfg = {};
 	struct mpam_msc_ris *ris = arg;
 	int ret;
@@ -2155,7 +2157,7 @@ static int mpam_reset_ris(void *arg)
 	spin_lock(&partid_max_lock);
 	partid_max = mpam_partid_max;
 	spin_unlock(&partid_max_lock);
-	for (partid = 0; partid <= partid_max; partid++) {
+	for (u32 partid = 0; partid <= partid_max; partid++) {
 		ret = mpam_reprogram_ris_partid(ris, partid, &reset_cfg);
 		if (ret)
 			return ret;
@@ -2207,7 +2209,6 @@ static int __write_config(void *arg)
 
 static void mpam_reprogram_msc(struct mpam_msc *msc)
 {
-	u16 partid;
 	bool reset;
 	struct mpam_config *cfg;
 	struct mpam_msc_ris *ris;
@@ -2231,7 +2232,7 @@ static void mpam_reprogram_msc(struct mpam_msc *msc)
 		arg.comp = ris->vmsc->comp;
 		arg.ris = ris;
 		reset = true;
-		for (partid = 0; partid <= mpam_partid_max; partid++) {
+		for (u32 partid = 0; partid <= mpam_partid_max; partid++) {
 			cfg = &ris->vmsc->comp->cfg[partid];
 			if (!bitmap_empty(cfg->features, MPAM_FEATURE_LAST))
 				reset = false;
@@ -2245,6 +2246,21 @@ static void mpam_reprogram_msc(struct mpam_msc *msc)
 			mpam_touch_msc(msc, &mpam_restore_mbwu_state, ris);
 	}
 	mutex_unlock(&msc->cfg_lock);
+}
+
+static int mpam_enable_msc_ecr(void *_msc)
+{
+	struct mpam_msc *msc = _msc;
+
+	return __mpam_write_reg(msc, MPAMF_ECR, MPAMF_ECR_INTEN);
+}
+
+/* This can run in mpam_disable(), and the interrupt handler on the same CPU */
+static int mpam_disable_msc_ecr(void *_msc)
+{
+	struct mpam_msc *msc = _msc;
+
+	return __mpam_write_reg(msc, MPAMF_ECR, 0);
 }
 
 static void _enable_percpu_irq(void *_irq)
@@ -2274,8 +2290,14 @@ static int mpam_cpu_online(unsigned int cpu)
 		if (msc->reenable_error_ppi)
 			_enable_percpu_irq(&msc->reenable_error_ppi);
 
-		if (atomic_fetch_inc(&msc->online_refs) == 0)
+		if (atomic_fetch_inc(&msc->online_refs) == 0) {
+			mutex_lock(&msc->error_irq_lock);
+			if (msc->error_irq_hw_enabled)
+				mpam_touch_msc(msc, mpam_enable_msc_ecr, msc);
+			mutex_unlock(&msc->error_irq_lock);
+
 			mpam_reprogram_msc(msc);
+		}
 	}
 
 	if (mpam_resctrl_enabled)
@@ -2940,21 +2962,6 @@ static char *mpam_errcode_names[16] = {
 	[12 ... 15] = "Reserved"
 };
 
-static int mpam_enable_msc_ecr(void *_msc)
-{
-	struct mpam_msc *msc = _msc;
-
-	return __mpam_write_reg(msc, MPAMF_ECR, MPAMF_ECR_INTEN);
-}
-
-/* This can run in mpam_disable(), and the interrupt handler on the same CPU */
-static int mpam_disable_msc_ecr(void *_msc)
-{
-	struct mpam_msc *msc = _msc;
-
-	return __mpam_write_reg(msc, MPAMF_ECR, 0);
-}
-
 /*
  * This will run as the threaded IRQ handler part when using MPAM-Fb, but
  * as the sole hard-IRQ handler for MMIO based accesses.
@@ -3466,9 +3473,10 @@ static void mpam_enable_once(void)
 	       mpam_partid_max + 1, mpam_pmg_max + 1);
 }
 
-static void mpam_reset_component_locked(struct mpam_component *comp)
+static int mpam_reset_component_locked(struct mpam_component *comp)
 {
 	struct mpam_vmsc *vmsc;
+	int first_err = 0;
 
 	lockdep_assert_cpus_held();
 	mpam_assert_partid_sizes_fixed();
@@ -3480,26 +3488,42 @@ static void mpam_reset_component_locked(struct mpam_component *comp)
 				 srcu_read_lock_held(&mpam_srcu)) {
 		struct mpam_msc *msc = vmsc->msc;
 		struct mpam_msc_ris *ris;
+		int ret;
 
 		list_for_each_entry_srcu(ris, &vmsc->ris, vmsc_list,
 					 srcu_read_lock_held(&mpam_srcu)) {
-			if (!ris->in_reset_state)
-				mpam_touch_msc(msc, mpam_reset_ris, ris);
+			if (!ris->in_reset_state) {
+				ret = mpam_touch_msc(msc, mpam_reset_ris, ris);
+				if (ret) {
+					if (!first_err)
+						first_err = ret;
+					continue;
+				}
+			}
 			ris->in_reset_state = true;
 		}
 	}
+
+	return first_err;
 }
 
-void mpam_reset_class_locked(struct mpam_class *class)
+int mpam_reset_class_locked(struct mpam_class *class)
 {
 	struct mpam_component *comp;
+	int first_err = 0;
+	int ret;
 
 	lockdep_assert_cpus_held();
 
 	guard(srcu)(&mpam_srcu);
 	list_for_each_entry_srcu(comp, &class->components, class_list,
-				 srcu_read_lock_held(&mpam_srcu))
-		mpam_reset_component_locked(comp);
+				 srcu_read_lock_held(&mpam_srcu)) {
+		ret = mpam_reset_component_locked(comp);
+		if (ret && !first_err)
+			first_err = ret;
+	}
+
+	return first_err;
 }
 
 static void mpam_reset_class(struct mpam_class *class)

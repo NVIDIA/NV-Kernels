@@ -34,6 +34,9 @@
 /* Mutex to protect rdtgroup access. */
 DEFINE_MUTEX(rdtgroup_mutex);
 
+/* Mutex to serialize mount and unmount. */
+static DEFINE_MUTEX(resctrl_mount_lock);
+
 static struct kernfs_root *rdt_root;
 
 struct rdtgroup rdtgroup_default;
@@ -49,7 +52,10 @@ LIST_HEAD(resctrl_schema_all);
  */
 static LIST_HEAD(mon_data_kn_priv_list);
 
-/* The filesystem can only be mounted once. */
+/*
+ * The filesystem can only be mounted once. Can only be updated
+ * while holding both resctrl_mount_lock and rdtgroup_mutex.
+ */
 bool resctrl_mounted;
 
 /* Kernel fs node for "info" directory under root */
@@ -663,12 +669,28 @@ static int __rdtgroup_move_task(struct task_struct *tsk,
 		return -EINVAL;
 	}
 
+	/*
+	 * Hold tasklist_lock for read so that resctrl_copy_process(), which
+	 * holds it for write, cannot read the CLOSID and the RMID of @tsk
+	 * while only one of the two has been updated.
+	 *
+	 * Hold tasklist_lock just for the @tsk update. A CPU running @tsk
+	 * keeps using the CLOSID and RMID that resctrl_arch_sched_in()
+	 * applied when @tsk was last scheduled in, so
+	 * update_task_closid_rmid() below has to interrupt that CPU for the
+	 * new resource group to take effect. Leave that until after
+	 * tasklist_lock has been dropped: a CPU waiting for tasklist_lock
+	 * for write waits with interrupts disabled, and @tsk's CPU is the
+	 * one that may be waiting, because @tsk may be forking.
+	 */
+	read_lock(&tasklist_lock);
 	if (rdtgrp->type == RDTMON_GROUP)
 		resctrl_arch_set_closid_rmid(tsk, rdtgrp->mon.parent->closid,
 					     rdtgrp->mon.rmid);
 	else
 		resctrl_arch_set_closid_rmid(tsk, rdtgrp->closid,
 					     rdtgrp->mon.rmid);
+	read_unlock(&tasklist_lock);
 
 	/*
 	 * Ensure the task's closid and rmid are written before determining if
@@ -2919,12 +2941,14 @@ static int rdt_enable_ctx(struct rdt_fs_context *ctx)
 		ret = resctrl_arch_set_cdp_enabled(RDT_RESOURCE_L2, true);
 		if (ret)
 			goto out_done;
+		cqm_request_cdp_rebuild(true);
 	}
 
 	if (ctx->enable_cdpl3) {
 		ret = resctrl_arch_set_cdp_enabled(RDT_RESOURCE_L3, true);
 		if (ret)
 			goto out_cdpl2;
+		cqm_request_cdp_rebuild(true);
 	}
 
 	if (ctx->enable_mba_mbps) {
@@ -3113,6 +3137,7 @@ static int rdt_get_tree(struct fs_context *fc)
 	if (ctx->enable_abi_playground)
 		enable_abi_playground();
 
+	mutex_lock(&resctrl_mount_lock);
 	cpus_read_lock();
 	mutex_lock(&rdtgroup_mutex);
 	/*
@@ -3140,6 +3165,8 @@ static int rdt_get_tree(struct fs_context *fc)
 	ret = rdt_enable_ctx(ctx);
 	if (ret)
 		goto out_root;
+
+	cqm_request_cdp_rebuild(ctx->enable_cdpl2 || ctx->enable_cdpl3);
 
 	ret = schemata_list_create();
 	if (ret)
@@ -3201,6 +3228,8 @@ static int rdt_get_tree(struct fs_context *fc)
 						   RESCTRL_PICK_ANY_CPU);
 	}
 
+	cqm_resume_limbo_handler();
+
 	goto out;
 
 out_psl:
@@ -3227,6 +3256,7 @@ out:
 	rdt_last_cmd_clear();
 	mutex_unlock(&rdtgroup_mutex);
 	cpus_read_unlock();
+	mutex_unlock(&resctrl_mount_lock);
 
 	if (ret && ctx->enable_abi_playground)
 		disable_abi_playground();
@@ -3331,6 +3361,11 @@ static int rdt_init_fs_context(struct fs_context *fc)
  * If @mask is not NULL the cpus on which moved tasks are running are set
  * in that mask so the update smp function call is restricted to affected
  * cpus.
+ *
+ * Tasks created while this walks the task list are handled by
+ * resctrl_copy_process(), which tasklist_lock serializes against this walk.
+ * A new task is either visible to the walk and moved with the others, or
+ * resctrl_copy_process() assigns it after the walk completes.
  */
 static void rdt_move_group_tasks(struct rdtgroup *from, struct rdtgroup *to,
 				 struct cpumask *mask)
@@ -3560,16 +3595,23 @@ static void rdt_kill_sb(struct super_block *sb)
 {
 	struct rdt_resource *r;
 
+	mutex_lock(&resctrl_mount_lock);
 	cpus_read_lock();
 	mutex_lock(&rdtgroup_mutex);
-
-	rdt_disable_ctx();
 
 	/* Put everything back to default values. */
 	for_each_alloc_capable_rdt_resource(r)
 		resctrl_arch_reset_all_ctrls(r);
 
 	resctrl_fs_teardown();
+
+	/*
+	 * Clear the CDP state after the cleanup. The CDP state decides
+	 * which hardware configuration a CLOSID refers to, so the teardown
+	 * must run with the state the configuration was created under.
+	 */
+	rdt_disable_ctx();
+
 	if (resctrl_arch_alloc_capable())
 		resctrl_arch_disable_alloc();
 	if (resctrl_arch_mon_capable())
@@ -3577,7 +3619,12 @@ static void rdt_kill_sb(struct super_block *sb)
 	resctrl_mounted = false;
 	kernfs_kill_sb(sb);
 	mutex_unlock(&rdtgroup_mutex);
+
+	/* The worker takes rdtgroup_mutex, so wait for it without it. */
+	cqm_drain_limbo_handler();
+
 	cpus_read_unlock();
+	mutex_unlock(&resctrl_mount_lock);
 
 	if (static_branch_unlikely(&resctrl_abi_playground))
 		disable_abi_playground();
@@ -4027,6 +4074,24 @@ static void rdtgroup_init_mba(struct rdt_resource *r, u32 closid)
 	}
 }
 
+/*
+ * Initialize a percentage resource that is not MBA (e.g. L3_MAX) with its
+ * default, the resource maximum. These are limits, not bitmaps: the CBM
+ * initializer ORs other groups' values together, which is meaningless for a
+ * percentage and can produce an out of range value.
+ */
+static void rdtgroup_init_percent(struct resctrl_schema *s)
+{
+	struct resctrl_staged_config *cfg;
+	struct rdt_ctrl_domain *d;
+
+	list_for_each_entry(d, &s->res->ctrl_domains, hdr.list) {
+		cfg = &d->staged_config[s->conf_type];
+		cfg->new_ctrl = resctrl_get_resource_default_ctrl(s->res);
+		cfg->have_new_ctrl = true;
+	}
+}
+
 /* Initialize MB_HLIM resource with default hardlim off (0). */
 static void rdtgroup_init_mb_hlim(struct resctrl_schema *s)
 {
@@ -4058,6 +4123,8 @@ static int rdtgroup_init_alloc(struct rdtgroup *rdtgrp)
 				continue;
 		} else if (r->rid == RDT_RESOURCE_MB_HLIM) {
 			rdtgroup_init_mb_hlim(s);
+		} else if (s->schema_fmt == RESCTRL_SCHEMA_PERCENT) {
+			rdtgroup_init_percent(s);
 		} else {
 			ret = rdtgroup_init_cat(s, rdtgrp->closid);
 			if (ret < 0)
@@ -4600,6 +4667,19 @@ static int rdtgroup_rename(struct kernfs_node *kn,
 	}
 
 	/*
+	 * Moving the group to another CTRL_MON group changes its CLOSID.
+	 * Where the RMID is only meaningful together with the CLOSID, this
+	 * changes the RMID index and the monitor state cannot follow the
+	 * move. A rename within the same CTRL_MON group keeps the index.
+	 */
+	if (resctrl_arch_rmid_idx_encode(rdtgrp->closid, rdtgrp->mon.rmid) !=
+	    resctrl_arch_rmid_idx_encode(new_prdtgrp->closid, rdtgrp->mon.rmid)) {
+		rdt_last_cmd_puts("Moving a MON group to a new CTRL_MON group is not supported\n");
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	/*
 	 * If the MON group is monitoring CPUs, the CPUs must be assigned to the
 	 * current parent CTRL_MON group and therefore cannot be assigned to
 	 * the new parent, making the move illegal.
@@ -4794,7 +4874,7 @@ void resctrl_offline_mon_domain(struct rdt_resource *r, struct rdt_domain_hdr *h
 		 * the RMID as busy creates RMID leaks if the
 		 * package never comes back.
 		 */
-		__check_limbo(d, true);
+		release_limbo_rmids(d);
 	}
 
 	domain_destroy_l3_mon_state(d);
