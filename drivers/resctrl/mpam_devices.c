@@ -2053,10 +2053,13 @@ static int mpam_restore_mbwu_state(void *_ris)
 			if (!mbwu_state->enabled)
 				continue;
 
-			mbwu_arg.ris = ris;
-			mbwu_arg.ctx = &mbwu_state->cfg;
-			mbwu_arg.type = mpam_msmon_choose_counter(class);
-			mbwu_arg.val = &val;
+			val = 0;
+			mbwu_arg = (struct mon_read) {
+				.ris = ris,
+				.ctx = &mbwu_state->cfg,
+				.type = mpam_msmon_choose_counter(class),
+				.val = &val,
+			};
 			mbwu_state->reset_on_next_read = true;
 		}
 
