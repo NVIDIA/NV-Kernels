@@ -3476,6 +3476,7 @@ static void mpam_enable_once(void)
 static int mpam_reset_component_locked(struct mpam_component *comp)
 {
 	struct mpam_vmsc *vmsc;
+	int first_err = 0;
 
 	lockdep_assert_cpus_held();
 	mpam_assert_partid_sizes_fixed();
@@ -3493,19 +3494,23 @@ static int mpam_reset_component_locked(struct mpam_component *comp)
 					 srcu_read_lock_held(&mpam_srcu)) {
 			if (!ris->in_reset_state) {
 				ret = mpam_touch_msc(msc, mpam_reset_ris, ris);
-				if (ret)
-					return ret;
+				if (ret) {
+					if (!first_err)
+						first_err = ret;
+					continue;
+				}
 			}
 			ris->in_reset_state = true;
 		}
 	}
 
-	return 0;
+	return first_err;
 }
 
 int mpam_reset_class_locked(struct mpam_class *class)
 {
 	struct mpam_component *comp;
+	int first_err = 0;
 	int ret;
 
 	lockdep_assert_cpus_held();
@@ -3514,11 +3519,11 @@ int mpam_reset_class_locked(struct mpam_class *class)
 	list_for_each_entry_srcu(comp, &class->components, class_list,
 				 srcu_read_lock_held(&mpam_srcu)) {
 		ret = mpam_reset_component_locked(comp);
-		if (ret)
-			return ret;
+		if (ret && !first_err)
+			first_err = ret;
 	}
 
-	return 0;
+	return first_err;
 }
 
 static void mpam_reset_class(struct mpam_class *class)
