@@ -44,6 +44,7 @@ int irq_set_chip(unsigned int irq, const struct irq_chip *chip)
 
 	scoped_irqdesc_get_and_lock(irq, 0) {
 		scoped_irqdesc->irq_data.chip = (struct irq_chip *)(chip ?: &no_irq_chip);
+		scoped_irqdesc->irq_data.percpu_active = IRQ_PERCPU_ACTIVE_LOCKED;
 		ret = 0;
 	}
 	/* For !CONFIG_SPARSE_IRQ make the irq show up in allocated_irqs. */

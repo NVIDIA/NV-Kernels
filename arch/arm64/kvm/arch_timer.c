@@ -653,7 +653,9 @@ out:
 static inline void set_timer_irq_phys_active(struct arch_timer_context *ctx, bool active)
 {
 	int r;
-	r = irq_set_irqchip_state(ctx->host_timer_irq, IRQCHIP_STATE_ACTIVE, active);
+
+	/* The IRQ stays requested from KVM initialization while vCPUs run. */
+	r = irq_set_percpu_irqchip_state(ctx->host_timer_irq, IRQCHIP_STATE_ACTIVE, active);
 	WARN_ON(r);
 }
 
@@ -1256,6 +1258,7 @@ static int timer_irq_set_vcpu_affinity(struct irq_data *d, void *vcpu)
 static int timer_irq_set_irqchip_state(struct irq_data *d,
 				       enum irqchip_irq_state which, bool val)
 {
+	/* Host timer forwarding is set at init before any vCPU can run. */
 	if (which != IRQCHIP_STATE_ACTIVE || !irqd_is_forwarded_to_vcpu(d))
 		return irq_chip_set_parent_state(d, which, val);
 
@@ -1295,9 +1298,19 @@ static int timer_irq_domain_alloc(struct irq_domain *domain, unsigned int virq,
 				  unsigned int nr_irqs, void *arg)
 {
 	irq_hw_number_t hwirq = (uintptr_t)arg;
+	struct irq_data *data;
+	int ret;
 
-	return irq_domain_set_hwirq_and_chip(domain, virq, hwirq,
-					     &timer_chip, NULL);
+	ret = irq_domain_set_hwirq_and_chip(domain, virq, hwirq, &timer_chip, NULL);
+	if (ret)
+		return ret;
+
+	/* The ACTIVE callback emulates activation with parent mask/unmask. */
+	data = irq_domain_get_irq_data(domain, virq);
+	if (data->parent_data->percpu_active == IRQ_PERCPU_ACTIVE_MASK)
+		data->percpu_active = IRQ_PERCPU_ACTIVE_SET;
+
+	return 0;
 }
 
 static void timer_irq_domain_free(struct irq_domain *domain, unsigned int virq,

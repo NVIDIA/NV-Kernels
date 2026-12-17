@@ -628,9 +628,15 @@ static int aic_irq_domain_map(struct irq_domain *id, unsigned int irq,
 				    handle_fasteoi_irq, NULL, NULL);
 		irqd_set_single_target(irq_desc_get_irq_data(irq_to_desc(irq)));
 	} else {
+		struct irq_data *data = irq_domain_get_irq_data(id, irq);
+		u32 fiq = AIC_HWIRQ_IRQ(hw);
+
 		irq_set_percpu_devid(irq);
 		irq_domain_set_info(id, irq, hw, &fiq_chip, id->host_data,
 				    handle_percpu_devid_irq, NULL, NULL);
+		/* The guest timer hardware mask and software bitmap are CPU-local. */
+		if (fiq == AIC_TMR_EL02_PHYS || fiq == AIC_TMR_EL02_VIRT)
+			data->percpu_active = IRQ_PERCPU_ACTIVE_MASK;
 	}
 
 	return 0;

@@ -1547,19 +1547,23 @@ static struct irq_chip gic_eoimode1_chip = {
 static int gic_irq_domain_map(struct irq_domain *d, unsigned int irq,
 			      irq_hw_number_t hw)
 {
+	struct irq_data *irqd = irq_domain_get_irq_data(d, irq);
+	enum gic_intid_range range = __get_intid_range(hw);
 	struct irq_chip *chip = &gic_chip;
-	struct irq_data *irqd = irq_desc_get_irq_data(irq_to_desc(irq));
 
 	if (static_branch_likely(&supports_deactivate_key))
 		chip = &gic_eoimode1_chip;
 
-	switch (__get_intid_range(hw)) {
+	switch (range) {
 	case SGI_RANGE:
 	case PPI_RANGE:
 	case EPPI_RANGE:
 		irq_set_percpu_devid(irq);
 		irq_domain_set_info(d, irq, hw, chip, d->host_data,
 				    handle_percpu_devid_irq, NULL, NULL);
+		/* PPI and EPPI active state lives in the local redistributor. */
+		if (range != SGI_RANGE)
+			irqd->percpu_active = IRQ_PERCPU_ACTIVE_SET;
 		break;
 
 	case SPI_RANGE:

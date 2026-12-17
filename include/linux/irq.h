@@ -161,6 +161,21 @@ struct irq_common_data {
 };
 
 /**
+ * enum irq_percpu_active - descriptor lock requirements for ACTIVE updates
+ * @IRQ_PERCPU_ACTIVE_LOCKED: Keep the IRQ descriptor lock.
+ * @IRQ_PERCPU_ACTIVE_SET: The ACTIVE state callback can run with only
+ *	local interrupts disabled.
+ * @IRQ_PERCPU_ACTIVE_MASK: The chip has no state callback and implements both
+ *	mask and unmask. These callbacks can run with only local interrupts
+ *	disabled when a child chip uses them to emulate ACTIVE state.
+ */
+enum irq_percpu_active {
+	IRQ_PERCPU_ACTIVE_LOCKED,
+	IRQ_PERCPU_ACTIVE_SET,
+	IRQ_PERCPU_ACTIVE_MASK,
+};
+
+/**
  * struct irq_data - per irq chip data passed down to chip functions
  * @mask:		precomputed bitmask for accessing the chip registers
  * @irq:		interrupt number
@@ -173,6 +188,8 @@ struct irq_common_data {
  *			irq_domain
  * @chip_data:		platform-specific per-chip private data for the chip
  *			methods, to allow shared chip implementations
+ * @percpu_active:	Lockless ACTIVE support for this domain layer. Set at
+ *			mapping time after installing the chip.
  */
 struct irq_data {
 	u32			mask;
@@ -185,6 +202,7 @@ struct irq_data {
 	struct irq_data		*parent_data;
 #endif
 	void			*chip_data;
+	enum irq_percpu_active	percpu_active;
 };
 
 /*
@@ -355,7 +373,7 @@ static inline bool irqd_is_wakeup_armed(struct irq_data *d)
 
 static inline bool irqd_is_forwarded_to_vcpu(struct irq_data *d)
 {
-	return __irqd_to_state(d) & IRQD_FORWARDED_TO_VCPU;
+	return READ_ONCE(__irqd_to_state(d)) & IRQD_FORWARDED_TO_VCPU;
 }
 
 static inline void irqd_set_forwarded_to_vcpu(struct irq_data *d)

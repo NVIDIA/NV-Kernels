@@ -218,11 +218,198 @@ static void irq_cpuhotplug_test(struct kunit *test)
 	free_irq(virq, NULL);
 }
 
+struct irq_test_state {
+	unsigned int calls;
+	unsigned int bus_locks;
+	unsigned int bus_unlocks;
+	enum irqchip_irq_state which;
+	bool irq_disabled;
+	bool locked;
+	bool value;
+	int error;
+};
+
+static int irq_test_set_state(struct irq_data *data, enum irqchip_irq_state which, bool val)
+{
+	struct irq_test_state *state = irq_data_get_irq_chip_data(data);
+
+	state->calls++;
+	state->which = which;
+	state->irq_disabled = irqs_disabled();
+	state->locked = raw_spin_is_locked(&irq_to_desc(data->irq)->lock);
+	state->value = val;
+	return state->error;
+}
+
+static void irq_test_bus_lock(struct irq_data *data)
+{
+	struct irq_test_state *state = irq_data_get_irq_chip_data(data);
+
+	state->bus_locks++;
+}
+
+static void irq_test_bus_unlock(struct irq_data *data)
+{
+	struct irq_test_state *state = irq_data_get_irq_chip_data(data);
+
+	state->bus_unlocks++;
+}
+
+static struct irq_chip irq_test_state_chip = {
+	.name			= "fake-state",
+	.irq_set_irqchip_state	= irq_test_set_state,
+};
+
+static struct irq_chip irq_test_bus_chip = {
+	.name			= "fake-bus",
+	.irq_set_irqchip_state	= irq_test_set_state,
+	.irq_bus_lock		= irq_test_bus_lock,
+	.irq_bus_sync_unlock	= irq_test_bus_unlock,
+};
+
+DEFINE_FREE(irq_test_desc, int,
+	if (_T >= 0)
+		irq_free_desc(_T));
+
+static void irq_test_expect_percpu_state(struct kunit *test, unsigned int irq,
+					 struct irq_test_state *state,
+					 enum irqchip_irq_state which, bool locked,
+					 bool irq_disabled)
+{
+	bool irq_restored;
+	unsigned long flags;
+	int ret;
+
+	state->calls = 0;
+	preempt_disable();
+	local_save_flags(flags);
+	if (irq_disabled)
+		local_irq_disable();
+	ret = irq_set_percpu_irqchip_state(irq, which, !irq_disabled);
+	irq_restored = irqs_disabled() == irq_disabled;
+	local_irq_restore(flags);
+	preempt_enable();
+
+	KUNIT_EXPECT_EQ(test, ret, state->error);
+	KUNIT_EXPECT_EQ(test, state->calls, 1);
+	KUNIT_EXPECT_EQ(test, state->which, which);
+	KUNIT_EXPECT_EQ(test, state->value, !irq_disabled);
+	KUNIT_EXPECT_TRUE(test, state->irq_disabled);
+	KUNIT_EXPECT_TRUE(test, irq_restored);
+	if (IS_ENABLED(CONFIG_SMP) || IS_ENABLED(CONFIG_DEBUG_SPINLOCK))
+		KUNIT_EXPECT_EQ(test, state->locked, locked);
+}
+
+static void irq_percpu_state_test(struct kunit *test)
+{
+	int irq __free(irq_test_desc) = -1;
+	struct irq_test_state state = {};
+	struct irq_data *data;
+
+	irq = irq_test_setup_fake_irq(test, NULL);
+	data = irq_get_irq_data(irq);
+	KUNIT_ASSERT_EQ(test, irq_set_chip(irq, &irq_test_state_chip), 0);
+	KUNIT_ASSERT_EQ(test, irq_set_chip_data(irq, &state), 0);
+	data->percpu_active = IRQ_PERCPU_ACTIVE_SET;
+	KUNIT_EXPECT_EQ(test,
+			irq_set_percpu_irqchip_state(irq, IRQCHIP_STATE_ACTIVE, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, state.calls, 0);
+	KUNIT_ASSERT_EQ(test, irq_set_percpu_devid(irq), 0);
+
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, false, false);
+	state.error = -EIO;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, false, true);
+	state.error = 0;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_PENDING, true, false);
+
+	KUNIT_ASSERT_EQ(test, irq_set_chip(irq, &irq_test_bus_chip), 0);
+	KUNIT_EXPECT_EQ(test, data->percpu_active, IRQ_PERCPU_ACTIVE_LOCKED);
+	data->percpu_active = IRQ_PERCPU_ACTIVE_SET;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, true, false);
+	KUNIT_EXPECT_EQ(test, state.bus_locks, 1);
+	KUNIT_EXPECT_EQ(test, state.bus_unlocks, 1);
+
+	KUNIT_ASSERT_EQ(test, irq_set_chip(irq, &irq_test_state_chip), 0);
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, true, false);
+}
+
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+static void irq_test_mask_active(struct irq_data *data)
+{
+	irq_test_set_state(data, IRQCHIP_STATE_ACTIVE, true);
+}
+
+static void irq_test_unmask_active(struct irq_data *data)
+{
+	irq_test_set_state(data, IRQCHIP_STATE_ACTIVE, false);
+}
+
+static int irq_test_set_parent_state(struct irq_data *data, enum irqchip_irq_state which, bool val)
+{
+	if (data->parent_data->chip->irq_mask) {
+		if (val)
+			irq_chip_mask_parent(data);
+		else
+			irq_chip_unmask_parent(data);
+		return 0;
+	}
+
+	return irq_chip_set_parent_state(data, which, val);
+}
+
+static struct irq_chip irq_test_mask_chip = {
+	.name			= "fake-mask",
+	.irq_mask		= irq_test_mask_active,
+	.irq_unmask		= irq_test_unmask_active,
+};
+
+static struct irq_chip irq_test_parent_state_chip = {
+	.name			= "fake-parent-state",
+	.irq_set_irqchip_state	= irq_test_set_parent_state,
+};
+
+static void irq_stacked_percpu_state_test(struct kunit *test)
+{
+	int irq __free(irq_test_desc) = -1;
+	struct irq_test_state state = {};
+	struct irq_data *data;
+	struct irq_data parent = {
+		.chip		= &irq_test_state_chip,
+		.chip_data	= &state,
+		.percpu_active	= IRQ_PERCPU_ACTIVE_SET,
+	};
+
+	irq = irq_test_setup_fake_irq(test, NULL);
+	data = irq_get_irq_data(irq);
+	KUNIT_ASSERT_EQ(test, irq_set_chip(irq, &irq_test_parent_state_chip), 0);
+	KUNIT_ASSERT_EQ(test, irq_set_percpu_devid(irq), 0);
+	parent.irq = irq;
+	data->parent_data = &parent;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, true, false);
+	data->percpu_active = IRQ_PERCPU_ACTIVE_SET;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, false, false);
+
+	parent.chip = &irq_test_bus_chip;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, true, false);
+	parent.chip = &irq_test_state_chip;
+	parent.percpu_active = IRQ_PERCPU_ACTIVE_MASK;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, true, false);
+	parent.chip = &irq_test_mask_chip;
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, false, false);
+	irq_test_expect_percpu_state(test, irq, &state, IRQCHIP_STATE_ACTIVE, false, true);
+	data->parent_data = NULL;
+}
+#endif
+
 static struct kunit_case irq_test_cases[] = {
 	KUNIT_CASE(irq_disable_depth_test),
 	KUNIT_CASE(irq_free_disabled_test),
 	KUNIT_CASE(irq_shutdown_depth_test),
 	KUNIT_CASE(irq_cpuhotplug_test),
+	KUNIT_CASE(irq_percpu_state_test),
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+	KUNIT_CASE(irq_stacked_percpu_state_test),
+#endif
 	{}
 };
 

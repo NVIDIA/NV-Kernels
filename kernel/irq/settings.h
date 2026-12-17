@@ -51,7 +51,7 @@ static inline bool irq_settings_is_per_cpu(struct irq_desc *desc)
 
 static inline bool irq_settings_is_per_cpu_devid(struct irq_desc *desc)
 {
-	return desc->status_use_accessors & _IRQ_PER_CPU_DEVID;
+	return READ_ONCE(desc->status_use_accessors) & _IRQ_PER_CPU_DEVID;
 }
 
 static inline void irq_settings_set_per_cpu(struct irq_desc *desc)
