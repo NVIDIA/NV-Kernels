@@ -17,6 +17,13 @@
  * for enumerating these registers and capabilities.
  */
 
+static void cxl_decoder_put(void *data)
+{
+	struct cxl_decoder *cxld = data;
+
+	put_device(&cxld->dev);
+}
+
 static int add_hdm_decoder(struct cxl_port *port, struct cxl_decoder *cxld)
 {
 	int rc;
@@ -1241,8 +1248,14 @@ static int devm_cxl_enumerate_decoders(struct cxl_hdm *cxlhdm,
 
 		rc = init_hdm_decoder(port, cxld, hdm, i, &dpa_base, info);
 		if (rc) {
-			if (rc == -ENOSPC)
+			if (rc == -ENOSPC) {
+				/* Reserve the hardware decoder ID until port teardown. */
+				rc = devm_add_action_or_reset(&port->dev,
+							      cxl_decoder_put, cxld);
+				if (rc)
+					return rc;
 				continue;
+			}
 			dev_warn(&port->dev,
 				 "Failed to initialize decoder%d.%d\n",
 				 port->id, i);
