@@ -245,6 +245,7 @@ void etm4_release_trace_id(struct etmv4_drvdata *drvdata)
 
 struct etm4_enable_arg {
 	struct etmv4_drvdata *drvdata;
+	struct coresight_path *path;
 	int rc;
 };
 
@@ -952,17 +953,12 @@ static int etm4_enable_sysfs(struct coresight_device *csdev, struct coresight_pa
 	 * ensures that register writes occur when cpu is powered.
 	 */
 	arg.drvdata = drvdata;
-<<<<<<< HEAD
-||||||| parent of fe2981411a19e (coresight: etm4x: fix inconsistencies with sysfs configuration)
-	arg.path = path;
-=======
 	arg.path = path;
 
 	scoped_guard(raw_spinlock, &drvdata->spinlock) {
 		drvdata->curr_config = drvdata->config;
 	}
 
->>>>>>> fe2981411a19e (coresight: etm4x: fix inconsistencies with sysfs configuration)
 	ret = smp_call_function_single(drvdata->cpu,
 				       etm4_enable_sysfs_smp_call, &arg, 1);
 	if (!ret)
@@ -1106,16 +1102,7 @@ static void etm4_disable_sysfs_smp_call(void *info)
 
 	etm4_disable_hw(drvdata);
 
-<<<<<<< HEAD
-	coresight_set_mode(drvdata->csdev, CS_MODE_DISABLED);
-||||||| parent of fe2981411a19e (coresight: etm4x: fix inconsistencies with sysfs configuration)
-	drvdata->csdev->path = NULL;
-	coresight_set_mode(drvdata->csdev, CS_MODE_DISABLED);
-=======
 	cscfg_csdev_disable_active_config(drvdata->csdev);
-
-	drvdata->csdev->path = NULL;
->>>>>>> fe2981411a19e (coresight: etm4x: fix inconsistencies with sysfs configuration)
 }
 
 static int etm4_disable_perf(struct coresight_device *csdev,
